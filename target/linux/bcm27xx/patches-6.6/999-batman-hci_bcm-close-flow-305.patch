@@ -1,4 +1,4 @@
-From: Batman <yellow.winson@gmail.com>
+From: Batman project <noreply@users.noreply.github.com>
 Subject: [PATCH] Bluetooth: hci_bcm: drop flow control before powering the controller off (#305)
 
 bcm_close() powers the controller off and only then is the serdev port
@@ -13,7 +13,7 @@ bound (120 ms measured with both patches).
 
 Written against kernel 6.6.138; downstream, rebase on kernel bumps.
 
-Signed-off-by: Batman <yellow.winson@gmail.com>
+Signed-off-by: Batman project <noreply@users.noreply.github.com>
 ---
 --- a/drivers/bluetooth/hci_bcm.c	2026-10-24 21:21:47.683724883 +0800
 +++ b/drivers/bluetooth/hci_bcm.c	2026-10-24 21:21:47.711261327 +0800
