@@ -1,11 +1,11 @@
-From: Batman <yellow.winson@gmail.com>
+From: Batman project <noreply@users.noreply.github.com>
 Subject: [PATCH] batman: enable the memory cgroup controller on Pi 3A+/3B+ (#209)
 
 Drop cgroup_disable=memory from the bcm2710-rpi-3-b-plus /chosen bootargs (the DTB the
 Pi 3A+ boots) by re-declaring bootargs at the end of the board file. Same reasoning as
 999-batman-enable-memcg.patch for the Pi 4. DTB-only: kernel binary and vermagic unchanged.
 
-Signed-off-by: Batman <yellow.winson@gmail.com>
+Signed-off-by: Batman project <noreply@users.noreply.github.com>
 ---
 --- a/arch/arm/boot/dts/broadcom/bcm2710-rpi-3-b-plus.dts	2026-10-01 23:27:31.041892346 +0800
 +++ b/arch/arm/boot/dts/broadcom/bcm2710-rpi-3-b-plus.dts	2026-10-01 23:27:31.046152516 +0800
