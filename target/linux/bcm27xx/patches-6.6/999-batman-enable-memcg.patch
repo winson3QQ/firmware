@@ -1,4 +1,4 @@
-From: Batman <yellow.winson@gmail.com>
+From: Batman project <noreply@users.noreply.github.com>
 Subject: [PATCH] batman: enable the memory cgroup controller on Pi 4 (#159/#98)
 
 Drop cgroup_disable=memory from the bcm2711 /chosen bootargs so the memory
@@ -10,7 +10,7 @@ on manet01. This touches a .dtsi only -> just the DTB is recompiled, the kernel
 binary and vermagic (6.6.138~42a5f0cc) are unchanged, so out-of-tree kmods
 stay ABI-compatible.
 
-Signed-off-by: Batman <yellow.winson@gmail.com>
+Signed-off-by: Batman project <noreply@users.noreply.github.com>
 ---
 --- a/arch/arm/boot/dts/broadcom/bcm2711-rpi-ds.dtsi
 +++ b/arch/arm/boot/dts/broadcom/bcm2711-rpi-ds.dtsi
