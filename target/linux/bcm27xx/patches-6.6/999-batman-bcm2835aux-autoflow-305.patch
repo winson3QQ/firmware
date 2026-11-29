@@ -1,4 +1,4 @@
-From: Batman <yellow.winson@gmail.com>
+From: Batman project <noreply@users.noreply.github.com>
 Subject: [PATCH] serial: 8250_bcm2835aux: hardware RTS/CTS auto flow control (#305)
 
 The mini UART can stop its transmitter on CTS and de-assert RTS when the
@@ -13,7 +13,7 @@ UPSTAT_AUTORTS is not set (no port->throttle in this driver). State in sysfs:
 <device>/autoflow. Written against kernel 6.6.138; downstream, rebase on
 kernel bumps.
 
-Signed-off-by: Batman <yellow.winson@gmail.com>
+Signed-off-by: Batman project <noreply@users.noreply.github.com>
 ---
 --- a/drivers/tty/serial/8250/8250_bcm2835aux.c	2026-10-24 21:03:42.786936994 +0800
 +++ b/drivers/tty/serial/8250/8250_bcm2835aux.c	2026-10-24 21:03:42.810566188 +0800
