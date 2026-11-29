@@ -2,7 +2,7 @@
 
 **正本是 Batman repo 的 `docs/boards-and-builds.md`**(在這棵樹裡也看得到:`feeds/batman/docs/boards-and-builds.md`)。這裡只列規則。
 
-- **分支 `build-3aplus` 同時 build 兩塊板**:`ekh-bcm2711`(Pi 4)和 `ekh-bcm2710`(Pi 3A+)。`build-108-batman` 凍結在 1.4.14,不要再用,也不要改。
+- **分支 `main` 同時 build 兩塊板**:`ekh-bcm2711`(Pi 4)和 `ekh-bcm2710`(Pi 3A+)。2026-11-29 前這條分支叫 `build-3aplus`(暫留、不再推);PR 都進 `main`。Pi 3A+ 同日停止開發:只保留能 build,不再驗證。`build-108-batman` 凍結在 1.4.14,不要再用,也不要改。
 - **唯一的 build 入口**:`scripts/build-board.sh <board> [--card]`。不要自己拼 `openmanet_setup.sh` 的參數,不要裸跑 `make defconfig`。
   - 配方在 `boards/<board>/batman-recipe`,CI 也讀同一份。
   - 產生的 `.config` 必須等於 `boards/<board>/batman-config.lock`。故意改配方或 feed pin 時:先跑 `build-board.sh <board> --update-lock`,review diff,再一起 commit。
