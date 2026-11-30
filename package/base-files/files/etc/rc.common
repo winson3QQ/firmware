@@ -134,17 +134,19 @@ extra_command "enabled" "Check if service is started on boot"
 		[ -r "$IPKG_INSTROOT/usr/lib/batman/gate.sh" ] || return 1
 		( . "$IPKG_INSTROOT/usr/lib/batman/gate.sh" && batman_gate "$(basename ${basescript:-$initscript})" )
 	}
+	# The gate sits here, not only in start(): an init that overrides boot() and calls rc_procd itself (dockerd) never
+	# goes through start() (Batman #455, Pi 4: f5 verdict, dockerd started at S99).
 	rc_procd() {
 		local method="set"
 		[ -n "$2" ] && method="add"
+		_batman_gate || return 1
 		procd_open_service "$(basename ${basescript:-$initscript})" "$initscript"
 		"$@"
 		procd_close_service "$method"
 	}
 
 	start() {
-		_batman_gate || return 1
-		rc_procd start_service "$@"
+		rc_procd start_service "$@" || return 1
 		if eval "type service_started" 2>/dev/null >/dev/null; then
 			service_started
 		fi

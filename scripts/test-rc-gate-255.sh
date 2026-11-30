@@ -22,6 +22,14 @@ START=50
 start_service(){ echo "STARTED RUNDIR=${RUNDIR:-unset}"; }
 reload_service(){ echo "RELOADED"; }
 EOF
+# dockerd's init overrides boot() and calls rc_procd itself, never start() (found on a Pi 4, Batman #455: f5 verdict,
+# dockerd started at S99 with no gate line): the gate must sit in rc_procd, not only in start().
+cat > "$T/etc/init.d/ownboot" <<'EOF'
+USE_PROCD=1
+START=99
+boot(){ rc_procd start_service; }
+start_service(){ echo "STARTED"; }
+EOF
 gatestub(){ cat > "$T/usr/lib/batman/gate.sh" <<'EOF'
 RUNDIR=/leaked
 batman_gate(){ echo "GATE $1" >&2; [ "$GATE_ANSWER" = allow ]; }
@@ -29,7 +37,7 @@ EOF
 }
 pass=0; bad=0
 ck(){ if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "ok   $1"; else bad=$((bad+1)); echo "BAD  $1: got [$2] want [$3]"; fi; }
-run(){ out=$(cd "$T" && IPKG_INSTROOT="$T" GATE_ANSWER=$1 sh "$T/rc.common" "$T/etc/init.d/svc" "$2" 2>"$T/err"); rc=$?; echo "$out|rc=$rc|$(grep -c '^GATE svc$' "$T/err")"; }
+run(){ s=${3:-svc}; out=$(cd "$T" && IPKG_INSTROOT="$T" GATE_ANSWER=$1 sh "$T/rc.common" "$T/etc/init.d/$s" "$2" 2>"$T/err"); rc=$?; echo "$out|rc=$rc|$(grep -c "^GATE $s\$" "$T/err")"; }
 
 : > "$T/etc/init.d/batconverge"; gatestub
 ck "allowed: start"        "$(run allow start)"  "STARTED RUNDIR=unset|rc=0|1"
@@ -39,9 +47,23 @@ ck "refused: boot"         "$(run deny boot)"    "|rc=1|1"
 ck "allowed: reload"       "$(run allow reload)" "RELOADED|rc=0|1"
 ck "refused: reload"       "$(run deny reload)"  "|rc=1|1"
 ck "refused: restart does not start" "$(run deny restart | cut -d'|' -f1)" ""
+ck "allowed: own boot() via rc_procd" "$(run allow boot ownboot)" "STARTED|rc=0|1"
+ck "refused: own boot() via rc_procd" "$(run deny boot ownboot | cut -d'|' -f1,3)" "|1"
 rm -f "$T/usr/lib/batman/gate.sh"
 ck "batconverge image, gate.sh missing: refused" "$(run allow start)" "|rc=1|0"
 rm -f "$T/etc/init.d/batconverge"
 ck "pre-#255 image (no batconverge): not gated" "$(run deny start)" "STARTED RUNDIR=unset|rc=0|0"
+# On a rootfs (BASEFILES=witness-root: the image the artifacts carry) every gated service's init must start through
+# rc_procd — the gate is there; an init that opens the procd service itself would bypass it (Batman #455).
+if [ -d "$BF/etc/init.d" ] && [ -f "$BF/etc/init.d/batconverge" ]; then
+	n=0
+	for f in "$BF"/etc/init.d/dropbear "$BF"/etc/init.d/uhttpd "$BF"/etc/init.d/rpcd "$BF"/etc/init.d/openmanetd \
+		"$BF"/etc/init.d/dockerd "$BF"/etc/init.d/batman-payload-*; do
+		[ -f "$f" ] || continue
+		n=$((n+1))
+		ck "gated init $(basename "$f") opens no procd service itself" "$(grep -cE '^[^#]*procd_(open|close)_service' "$f")" 0
+	done
+	ck "gated inits found in the rootfs" "$([ $n -ge 4 ] && echo yes || echo "only $n")" yes
+fi
 echo "rc-gate-255 tests: $pass ok, $bad bad"
 [ $bad = 0 ] && [ $pass -gt 0 ]
