@@ -13,7 +13,7 @@ mkdir -p "$T/lib/functions" "$T/etc/init.d" "$T/usr/lib/batman"
 cp "$BF/lib/functions.sh" "$T/lib/functions.sh"; cp "$BF/lib/functions/service.sh" "$T/lib/functions/service.sh"
 cp "$BF/etc/rc.common" "$T/rc.common"
 cat > "$T/lib/functions/procd.sh" <<'EOF'
-procd_open_service(){ :; }; procd_close_service(){ :; }; procd_lock(){ :; }; procd_kill(){ :; }
+procd_open_service(){ :; }; procd_close_service(){ :; }; procd_lock(){ :; }; procd_kill(){ echo "KILLED $1" >&2; }
 procd_running(){ return 1; }; _procd_ubus_call(){ :; }; _procd_status(){ :; }
 EOF
 cat > "$T/etc/init.d/svc" <<'EOF'
@@ -32,22 +32,26 @@ start_service(){ echo "STARTED"; }
 EOF
 gatestub(){ cat > "$T/usr/lib/batman/gate.sh" <<'EOF'
 RUNDIR=/leaked
-batman_gate(){ echo "GATE $1" >&2; [ "$GATE_ANSWER" = allow ]; }
+n=$(cat "$IPKG_INSTROOT/gate.calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$IPKG_INSTROOT/gate.calls"
+batman_gate(){ echo "GATE $1" >&2; case "$GATE_ANSWER:$n" in allow:* | allow-then-deny:1) return 0 ;; esac; return 1; }
 EOF
 }
 pass=0; bad=0
 ck(){ if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "ok   $1"; else bad=$((bad+1)); echo "BAD  $1: got [$2] want [$3]"; fi; }
-run(){ s=${3:-svc}; out=$(cd "$T" && IPKG_INSTROOT="$T" GATE_ANSWER=$1 sh "$T/rc.common" "$T/etc/init.d/$s" "$2" 2>"$T/err"); rc=$?; echo "$out|rc=$rc|$(grep -c "^GATE $s\$" "$T/err")"; }
+run(){ s=${3:-svc}; rm -f "$T/gate.calls"; out=$(cd "$T" && IPKG_INSTROOT="$T" GATE_ANSWER=$1 sh "$T/rc.common" "$T/etc/init.d/$s" "$2" 2>"$T/err"); rc=$?; echo "$out|rc=$rc|$(grep -c "^GATE $s\$" "$T/err")$(grep -q "^KILLED $s\$" "$T/err" && echo "|killed")"; }
 
 : > "$T/etc/init.d/batconverge"; gatestub
-ck "allowed: start"        "$(run allow start)"  "STARTED RUNDIR=unset|rc=0|1"
+ck "allowed: start"        "$(run allow start)"  "STARTED RUNDIR=unset|rc=0|2"
 ck "refused: start"        "$(run deny start)"   "|rc=1|1"
-ck "allowed: boot"         "$(run allow boot)"   "STARTED RUNDIR=unset|rc=0|1"
+ck "allowed: boot"         "$(run allow boot)"   "STARTED RUNDIR=unset|rc=0|2"
 ck "refused: boot"         "$(run deny boot)"    "|rc=1|1"
 ck "allowed: reload"       "$(run allow reload)" "RELOADED|rc=0|1"
 ck "refused: reload"       "$(run deny reload)"  "|rc=1|1"
 ck "refused: restart does not start" "$(run deny restart | cut -d'|' -f1)" ""
-ck "allowed: own boot() via rc_procd" "$(run allow boot ownboot)" "STARTED|rc=0|1"
+ck "allowed: own boot() via rc_procd" "$(run allow boot ownboot)" "STARTED|rc=0|2"
+# r3 B MINOR-2: the verdict changed between the first answer and `service set` -> the instance is killed, rc != 0
+ck "allowed then refused: start killed" "$(run allow-then-deny start)" "STARTED RUNDIR=unset|rc=1|2|killed"
+ck "allowed then refused: own boot() killed" "$(run allow-then-deny boot ownboot)" "STARTED|rc=1|2|killed"
 ck "refused: own boot() via rc_procd" "$(run deny boot ownboot | cut -d'|' -f1,3)" "|1"
 rm -f "$T/usr/lib/batman/gate.sh"
 ck "batconverge image, gate.sh missing: refused" "$(run allow start)" "|rc=1|0"
@@ -58,7 +62,8 @@ ck "pre-#255 image (no batconverge): not gated" "$(run deny start)" "STARTED RUN
 if [ -d "$BF/etc/init.d" ] && [ -f "$BF/etc/init.d/batconverge" ]; then
 	n=0
 	for f in "$BF"/etc/init.d/dropbear "$BF"/etc/init.d/uhttpd "$BF"/etc/init.d/rpcd "$BF"/etc/init.d/openmanetd \
-		"$BF"/etc/init.d/dockerd "$BF"/etc/init.d/batman-payload-*; do
+		"$BF"/etc/init.d/dockerd "$BF"/etc/init.d/ttyd "$BF"/etc/init.d/tailscale "$BF"/etc/init.d/dpp-handler \
+		"$BF"/etc/init.d/batman-payload-*; do
 		[ -f "$f" ] || continue
 		n=$((n+1))
 		ck "gated init $(basename "$f") opens no procd service itself" "$(grep -cE '^[^#]*procd_(open|close)_service' "$f")" 0

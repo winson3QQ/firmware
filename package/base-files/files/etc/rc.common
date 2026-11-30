@@ -143,6 +143,10 @@ extra_command "enabled" "Check if service is started on boot"
 		procd_open_service "$(basename ${basescript:-$initscript})" "$initscript"
 		"$@"
 		procd_close_service "$method"
+		# asked again once procd has the service: a re-converge that changed the verdict between the first answer and
+		# `service set` stopped nothing (procd had no instance yet); refused now -> the instance just set is killed
+		# (Batman #455 security re-review r3 B MINOR-2)
+		_batman_gate || { procd_kill "$(basename ${basescript:-$initscript})"; return 1; }
 	}
 
 	start() {
