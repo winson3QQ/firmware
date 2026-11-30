@@ -24,12 +24,14 @@ mk() { # channel
 	printf 'BATMAN_RELEASE=1.5.14\nBATMAN_CHANNEL=%s\nBATMAN_BUILD_N=26\n' "$1" > batman-release.env
 	echo 'CONFIG_VERSION_CODE="1.8.0"' > .config
 	echo "src-git batman https://example/Batman.git^$PIN" > feeds.conf.default
-	printf 'files/etc/batman-build\nfiles/etc/batman-patch-witness\nfiles/usr/share/batman/release-root.pub\nfiles/usr/share/batman/release-min-serial\nfeeds/\n' > .gitignore
+	printf 'files/etc/batman-build\nfiles/etc/batman-patch-witness\nfiles/usr/share/batman/release-root.pub\nfiles/usr/share/batman/release-min-serial\nfiles/usr/share/batman/lab-authorized-keys\nfeeds/\n/keys/\n' > .gitignore
 	git init -q && git add -A && git -c user.email=x@x -c user.name=x commit -qm fw
 }
 run() { (cd $T/fw && sh scripts/stamp-batman-build.sh ekh-bcm2711 "$@" > $T/out 2>&1); echo $?; }
 key() { [ -f $T/fw/files/usr/share/batman/release-root.pub ] && cat $T/fw/files/usr/share/batman/release-root.pub || echo none; }
 ser() { cat $T/fw/files/usr/share/batman/release-min-serial 2>/dev/null || echo none; }
+lab() { cat $T/fw/files/usr/share/batman/lab-authorized-keys 2>/dev/null || echo none; }
+LAB='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIlab lab@bench'
 st() { sed -n "s/^$1=//p" $T/fw/files/etc/batman-build; }
 
 mk wsl
@@ -37,7 +39,14 @@ ck wsl-rc "$(run)" 0
 ck wsl-no-key "$(key)" none
 ck wsl-no-bench "$(st BATMAN_BENCH_TRUST)" ""
 ck wsl-clean "$(st BATMAN_DIRTY)" 0
+ck wsl-no-lab "$(lab)" none
+# #255: a bench build needs the build host's lab public keys (keys/, untracked), well formed
+ck bench-without-lab-keys "$(run --bench T)" 1
+mkdir -p $T/fw/keys; printf '%s\ncommand="sh" %s\n' "$LAB" "$LAB" > $T/fw/keys/lab-authorized-keys
+ck bench-lab-key-with-option "$(run --bench T)" 1
+printf '%s\n\n' "$LAB" > $T/fw/keys/lab-authorized-keys
 ck bench-rc "$(run --bench T)" 0
+ck bench-lab "$(lab)" "$LAB"
 ck bench-key "$(key)" "$(cat $TPUB)"
 ck bench-serial "$(ser)" 1
 ck bench-flag "$(st BATMAN_BENCH_TRUST)" T
@@ -46,6 +55,7 @@ ck bench-still-clean "$(st BATMAN_DIRTY)" 0
 ck bench-then-plain-rc "$(run)" 0
 ck bench-then-plain-no-key "$(key)" none
 ck bench-then-plain-no-flag "$(st BATMAN_BENCH_TRUST)" ""
+ck bench-then-plain-no-lab "$(lab)" none
 ck bench-other-value "$(run --bench R)" 1
 ck bench-no-value "$(run --bench)" 1
 ck env-does-not-bench "$(BATMAN_BENCH_TRUST=T BENCH=T run)" 0

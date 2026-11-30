@@ -6,6 +6,9 @@
 # #254 P3 §3.7.2: the image's release root key (what the app update trusts) is placed HERE, by the build kind:
 #   rel           keys/release-root.pub (R) + keys/release-min-serial — missing (before #255) = the rel build fails
 #   --bench T     the batman feed's tests/keys/T.pub + min-serial 1, BATMAN_BENCH_TRUST=T, ".bench" in the version
+#                 + keys/lab-authorized-keys (this build host's lab public keys, never committed: /keys/ is ignored)
+#                 as usr/share/batman/lab-authorized-keys — the ONLY keys a bench node accepts while it is not
+#                 claimed (#255 design §6.2); missing, empty or a line that is not a plain public key = refused
 #                 (bench nodes such as 02 / 04 only; only from this ARGUMENT — never from the environment — so a CI
 #                 env: or a bare stamp run never makes one; rel + --bench refuses)
 #   wsl / ci      no key: the app update answers reason 24 (ssh sysupgrade / reflash only)
@@ -75,7 +78,7 @@ VER="$REL-$CH.$N+$F7.fw$W7"; [ -n "$BENCH" ] && VER="$VER.bench" # before .dirty
 # the root key files: removed first (they are .gitignore'd; a tree that built bench before must not leave T in
 # the next ordinary build), then placed by the build kind
 KD=files/usr/share/batman
-rm -f "$KD/release-root.pub" "$KD/release-min-serial"
+rm -f "$KD/release-root.pub" "$KD/release-min-serial" "$KD/lab-authorized-keys"
 case "$CH:$BENCH" in
 rel:)
 	[ -f keys/release-root.pub ] && [ ! -L keys/release-root.pub ] && [ -f keys/release-min-serial ] && [ ! -L keys/release-min-serial ] || {
@@ -84,7 +87,13 @@ rel:)
 *:T)
 	TP=feeds/batman/tests/keys/T.pub
 	[ -f "$TP" ] && [ ! -L "$TP" ] || { echo "stamp: --bench but the batman feed has no tests/keys/T.pub" >&2; exit 1; }
-	mkdir -p "$KD"; cp "$TP" "$KD/release-root.pub"; echo 1 > "$KD/release-min-serial" ;;
+	mkdir -p "$KD"; cp "$TP" "$KD/release-root.pub"; echo 1 > "$KD/release-min-serial"
+	LK=keys/lab-authorized-keys
+	[ -f "$LK" ] && [ ! -L "$LK" ] && grep -q . "$LK" || {
+		echo "stamp: --bench needs $LK (the lab public keys a bench node accepts while not claimed, #255)" >&2; exit 1; }
+	! grep -v '^$' "$LK" | grep -Evq '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/=]+( [!-~]+)?$' || {
+		echo "stamp: $LK has a line that is not a plain public key (no options such as command=)" >&2; exit 1; }
+	grep -v '^$' "$LK" > "$KD/lab-authorized-keys"; chmod 0644 "$KD/lab-authorized-keys" ;;
 esac
 
 mkdir -p files/etc
