@@ -24,7 +24,9 @@ mk() { # channel
 	printf 'BATMAN_RELEASE=1.5.14\nBATMAN_CHANNEL=%s\nBATMAN_BUILD_N=26\n' "$1" > batman-release.env
 	echo 'CONFIG_VERSION_CODE="1.8.0"' > .config
 	echo "src-git batman https://example/Batman.git^$PIN" > feeds.conf.default
-	printf 'files/etc/batman-build\nfiles/etc/batman-patch-witness\nfiles/usr/share/batman/release-root.pub\nfiles/usr/share/batman/release-min-serial\nfiles/usr/share/batman/lab-authorized-keys\nfeeds/\n/keys/\n' > .gitignore
+	# the real .gitignore (a hand-written list here once hid that the lab keys file was not ignored: the second
+	# bench build came out dirty) plus the fake tree's own feeds/
+	cp "$FW/.gitignore" .gitignore; printf 'feeds/\n' >> .gitignore
 	git init -q && git add -A && git -c user.email=x@x -c user.name=x commit -qm fw
 }
 run() { (cd $T/fw && sh scripts/stamp-batman-build.sh ekh-bcm2711 "$@" > $T/out 2>&1); echo $?; }
@@ -47,6 +49,8 @@ ck bench-lab-key-with-option "$(run --bench T)" 1
 printf '%s\n\n' "$LAB" > $T/fw/keys/lab-authorized-keys
 ck bench-rc "$(run --bench T)" 0
 ck bench-lab "$(lab)" "$LAB"
+ck bench-again-rc "$(run --bench T)" 0
+ck bench-again-clean "$(st BATMAN_DIRTY)" 0   # what the first bench build left behind is not a build input
 ck bench-key "$(key)" "$(cat $TPUB)"
 ck bench-serial "$(ser)" 1
 ck bench-flag "$(st BATMAN_BENCH_TRUST)" T
