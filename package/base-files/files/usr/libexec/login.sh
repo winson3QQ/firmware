@@ -12,6 +12,8 @@
 	esac
 }
 
-[ "$(uci -q get system.@system[0].ttylogin)" = 1 ] || exec /bin/login -f root
+# Batman #255: a password-less root shell only when ttylogin is explicitly 0; unreadable / missing / anything
+# else asks for the password (rom root is "!", so nobody gets in until an owner sets one).
+[ "$(uci -q get system.@system[0].ttylogin)" = 0 ] && exec /bin/login -f root
 
 exec /bin/login
