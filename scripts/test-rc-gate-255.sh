@@ -1,0 +1,47 @@
+#!/bin/bash
+# test-rc-gate-255.sh — /etc/rc.common runs the Batman #255 service gate before a procd service's start_service and
+# reload_service (Batman docs/design/255-state-layout.md §6.2: init start, procd triggers and hotplug all come through
+# here). The real rc.common, lib/functions.sh and service.sh from this tree in a fake root (IPKG_INSTROOT), procd.sh
+# and the gate stubbed. Cases: allowed -> started / reloaded; refused -> neither, rc != 0; `boot` goes through start;
+# an image without batconverge (pre-#255) is not gated; an image WITH batconverge but no gate.sh refuses (fail
+# closed); the gate runs in a subshell (its variables do not leak into the init). Nothing checked = FAIL.
+set -u
+FW=$(cd "$(dirname "$0")/.." && pwd)
+BF=${BASEFILES:-$FW/package/base-files/files}
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+mkdir -p "$T/lib/functions" "$T/etc/init.d" "$T/usr/lib/batman"
+cp "$BF/lib/functions.sh" "$T/lib/functions.sh"; cp "$BF/lib/functions/service.sh" "$T/lib/functions/service.sh"
+cp "$BF/etc/rc.common" "$T/rc.common"
+cat > "$T/lib/functions/procd.sh" <<'EOF'
+procd_open_service(){ :; }; procd_close_service(){ :; }; procd_lock(){ :; }; procd_kill(){ :; }
+procd_running(){ return 1; }; _procd_ubus_call(){ :; }; _procd_status(){ :; }
+EOF
+cat > "$T/etc/init.d/svc" <<'EOF'
+USE_PROCD=1
+START=50
+start_service(){ echo "STARTED RUNDIR=${RUNDIR:-unset}"; }
+reload_service(){ echo "RELOADED"; }
+EOF
+gatestub(){ cat > "$T/usr/lib/batman/gate.sh" <<'EOF'
+RUNDIR=/leaked
+batman_gate(){ echo "GATE $1" >&2; [ "$GATE_ANSWER" = allow ]; }
+EOF
+}
+pass=0; bad=0
+ck(){ if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "ok   $1"; else bad=$((bad+1)); echo "BAD  $1: got [$2] want [$3]"; fi; }
+run(){ out=$(cd "$T" && IPKG_INSTROOT="$T" GATE_ANSWER=$1 sh "$T/rc.common" "$T/etc/init.d/svc" "$2" 2>"$T/err"); rc=$?; echo "$out|rc=$rc|$(grep -c '^GATE svc$' "$T/err")"; }
+
+: > "$T/etc/init.d/batconverge"; gatestub
+ck "allowed: start"        "$(run allow start)"  "STARTED RUNDIR=unset|rc=0|1"
+ck "refused: start"        "$(run deny start)"   "|rc=1|1"
+ck "allowed: boot"         "$(run allow boot)"   "STARTED RUNDIR=unset|rc=0|1"
+ck "refused: boot"         "$(run deny boot)"    "|rc=1|1"
+ck "allowed: reload"       "$(run allow reload)" "RELOADED|rc=0|1"
+ck "refused: reload"       "$(run deny reload)"  "|rc=1|1"
+ck "refused: restart does not start" "$(run deny restart | cut -d'|' -f1)" ""
+rm -f "$T/usr/lib/batman/gate.sh"
+ck "batconverge image, gate.sh missing: refused" "$(run allow start)" "|rc=1|0"
+rm -f "$T/etc/init.d/batconverge"
+ck "pre-#255 image (no batconverge): not gated" "$(run deny start)" "STARTED RUNDIR=unset|rc=0|0"
+echo "rc-gate-255 tests: $pass ok, $bad bad"
+[ $bad = 0 ] && [ $pass -gt 0 ]
