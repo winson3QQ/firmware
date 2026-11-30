@@ -1033,6 +1033,10 @@ hostapd_set_config() {
 	}
 
 	ubus wait_for hostapd
+	local f
+	for f in /var/run/hostapd-"$phy"*; do
+		[ -f "$f" ] && [ ! -L "$f" ] && chgrp network "$f" && chmod 0640 "$f"
+	done
 	local hostapd_res="$(ubus_call hostapd config_set "{ \"phy\": \"$phy\", \"radio\": $radio, \"config\":\"${hostapd_conf_file}\", \"prev_config\": \"${hostapd_conf_file}.prev\"}")"
 	ret="$?"
 	[ "$ret" != 0 -o -z "$hostapd_res" ] && {
@@ -1226,6 +1230,10 @@ drv_mac80211_setup() {
 	}
 
 	hostapd_conf_file="/var/run/hostapd-$phy$vif_phy_suffix.conf"
+	# Batman #255: the hostapd config and its .psk / .vlan / .sae files carry the AP / mesh passwords. netifd runs
+	# this with umask 022 (world-readable). Created 0640 from the start; hostapd_set_config gives them to group
+	# network (hostapd runs as network).
+	umask 027
 
 	macidx=0
 	staidx=0
