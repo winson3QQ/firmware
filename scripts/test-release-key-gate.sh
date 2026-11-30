@@ -18,6 +18,7 @@ root(){ # <name> <channel|-> <bench|-> [pub] [serial]
 	[ "$2" = - ] || { echo "BATMAN_VERSION=1.5.14-$2.26+a.fwb"; echo "BATMAN_CHANNEL=$2"; [ "$3" = - ] || echo "BATMAN_BENCH_TRUST=$3"; } > $d/etc/batman-build
 	[ -z "${4:-}" ] || echo "$4" > $d/usr/share/batman/release-root.pub
 	[ -z "${5:-}" ] || echo "$5" > $d/usr/share/batman/release-min-serial
+	[ -z "${6:-}" ] || printf '%s\n' "$6" > $d/usr/share/batman/lab-authorized-keys
 	echo $d
 }
 case_(){ # <want ok|FAIL[:reason]> <name> <dir> [mode] — a FAIL must give the expected reason, not just any
@@ -33,8 +34,17 @@ case_ ok   "no stamp (fast-build), no key"     "$(root a - -)"
 case_ FAIL "wsl with a key"                    "$(root a wsl - $TP 1)"
 case_ FAIL "wsl with only a serial file"       "$(root a wsl - '' 1)"
 case_ FAIL "no stamp with a key"               "$(root a - - $TP 1)"
-case_ ok   "bench T"                           "$(root a wsl T $TP 1)"
-case_ FAIL "bench T in CI (--ci)"              "$(root a wsl T $TP 1)" --ci
+LAB="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIlab lab@bench"
+case_ ok   "bench T"                           "$(root a wsl T $TP 1 "$LAB")"
+case_ "FAIL:without usr/share/batman/lab-authorized-keys" "bench without lab keys (#255)" "$(root a wsl T $TP 1)"
+case_ "FAIL:not a plain public key" "bench lab keys with command= (#255)" "$(root a wsl T $TP 1 "command=\"sh\" $LAB")"
+d=$(root a wsl T $TP 1); : > $d/usr/share/batman/lab-authorized-keys
+case_ "FAIL:is empty" "bench, empty lab keys (#255)"   "$d"
+d=$(root a wsl T $TP 1); ln -s /root/.ssh/authorized_keys $d/usr/share/batman/lab-authorized-keys
+case_ "FAIL:not a regular file" "bench, lab keys a symlink (#255)" "$d"
+case_ "FAIL:carrying lab-authorized-keys" "wsl with lab keys (#255)"  "$(root a wsl - "" "" "$LAB")"
+case_ "FAIL:carrying lab-authorized-keys" "rel with lab keys (#255)"  "$(root a rel - $RP 3 "$LAB")"
+case_ FAIL "bench T in CI (--ci)"              "$(root a wsl T $TP 1 "$LAB")" --ci
 case_ FAIL "bench with a key that is not T"    "$(root a wsl T $RP 1)"
 case_ FAIL "bench without its key"             "$(root a wsl T)"
 case_ "FAIL:want 1" "bench, serial 2"                   "$(root a wsl T $TP 2)"

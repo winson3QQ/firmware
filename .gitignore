@@ -41,3 +41,6 @@ files/etc/batman-patch-witness
 # the release root key files, placed by stamp-batman-build.sh by build kind (#254 P3 §3.7.2)
 files/usr/share/batman/release-root.pub
 files/usr/share/batman/release-min-serial
+
+# this build host's release / lab keys (stamp-batman-build.sh reads them; #254 R, #255 lab keys) — never commit
+/keys/
