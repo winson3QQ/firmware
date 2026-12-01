@@ -14,9 +14,10 @@ ROOT=${1:?usage: $0 <rootfs dir>}
 LIST=${WRITERS_LIST:-$TREE/scripts/wireless-writers-255.txt}
 [ -d "$ROOT/etc" ] || { echo "FAIL $ROOT is not a rootfs"; exit 1; }
 [ -f "$LIST" ] || { echo "FAIL no $LIST"; exit 1; }
-PAT="uci[^|]*(set|delete|commit|batch)[^|]*wireless|\"wireless\"|'wireless'"
+# a literal wireless uci write, or an indirect one: `wifi config` (detect: mac80211.uc / morse.sh piped into uci batch)
+PAT="uci[^|]*(set|delete|commit|batch)[^|]*wireless|\"wireless\"|'wireless'|wifi config|/sbin/wifi config"
 scan(){ # <root> -> relative paths of candidate writers
-	( cd "$1" && grep -rlE "$PAT" etc lib usr/bin usr/sbin usr/lib usr/libexec usr/share/ucode usr/share/rpcd/ucode 2>/dev/null ) \
+	( cd "$1" && grep -rlE "$PAT" etc lib sbin usr/bin usr/sbin usr/lib usr/libexec usr/share/ucode usr/share/rpcd/ucode 2>/dev/null ) \
 		| grep -vE '^usr/lib/lua/luci/view/|^usr/lib/opkg/info/|\.(so|ko)(\.[0-9]+)*$' | sort -u
 }
 listed(){ sed -n 's/^\([^#[:space:]][^[:space:]]*\).*/\1/p' "$LIST" | sort -u; }

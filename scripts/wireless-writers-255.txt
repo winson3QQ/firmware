@@ -34,3 +34,8 @@ usr/share/rpcd/ucode/meshvisualizer                 rpcd — reads the wireless 
 usr/libexec/rpcd/switch_wifi_driver                 rpcd plugin — no acl.d group grants it (test-acl-wireless-255.sh), root login only = S-A;
                                                     its migration chain (14/15 hotplug) changes the file -> the gate refuses -> radio down until reboot
 usr/lib/batman/gate.sh                              runtime — the wireless gate: reads /etc/config/wireless (its hash) and /tmp/.uci, never writes
+etc/init.d/boot                                     S10 — boot() runs `wifi config` (detect) before S11
+etc/hotplug.d/ieee80211/10-wifi-detect              phy add — `wifi config` adds a missing radio section only; a normal boot adds nothing
+                                                    (build 44: no gate refusal over 4 boots); a radio added at runtime (USB) changes the
+                                                    file -> the gate refuses until reboot, then S11 verifies the new file (fail closed)
+sbin/wifi                                           `wifi config` — the detect implementation (mac80211.uc / morse.sh piped into uci batch)
