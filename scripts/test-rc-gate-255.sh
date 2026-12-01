@@ -57,6 +57,10 @@ rm -f "$T/usr/lib/batman/gate.sh"
 ck "batconverge image, gate.sh missing: refused" "$(run allow start)" "|rc=1|0"
 rm -f "$T/etc/init.d/batconverge"
 ck "pre-#255 image (no batconverge): not gated" "$(run deny start)" "STARTED RUNDIR=unset|rc=0|0"
+# SL-2 (r9 A MINOR-10 / B 9): batconverge removed from the overlay but still in /rom -> still gated
+mkdir -p "$T/rom/etc/init.d"; : > "$T/rom/etc/init.d/batconverge"; gatestub
+ck "batconverge only in /rom: gated" "$(run deny start)" "|rc=1|1"
+rm -f "$T/rom/etc/init.d/batconverge"
 # On a rootfs (BASEFILES=witness-root: the image the artifacts carry) every gated service's init must start through
 # rc_procd — the gate is there; an init that opens the procd service itself would bypass it (Batman #455).
 if [ -d "$BF/etc/init.d" ] && [ -f "$BF/etc/init.d/batconverge" ]; then

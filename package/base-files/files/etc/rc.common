@@ -130,7 +130,7 @@ extra_command "enabled" "Check if service is started on boot"
 	# passes the service gate first (init start, procd triggers and hotplug all come through here; gate.sh missing
 	# = refused). In a subshell: the gate's variables never reach the init script. Older images are not gated.
 	_batman_gate() {
-		[ -e "$IPKG_INSTROOT/etc/init.d/batconverge" ] || return 0
+		[ -e "$IPKG_INSTROOT/rom/etc/init.d/batconverge" ] || [ -e "$IPKG_INSTROOT/etc/init.d/batconverge" ] || return 0
 		[ -r "$IPKG_INSTROOT/usr/lib/batman/gate.sh" ] || return 1
 		( . "$IPKG_INSTROOT/usr/lib/batman/gate.sh" && batman_gate "$(basename ${basescript:-$initscript})" )
 	}
