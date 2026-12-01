@@ -33,3 +33,4 @@ usr/share/rpcd/ucode/luci                           rpcd — reads the wireless 
 usr/share/rpcd/ucode/meshvisualizer                 rpcd — reads the wireless only
 usr/libexec/rpcd/switch_wifi_driver                 rpcd plugin — no acl.d group grants it (test-acl-wireless-255.sh), root login only = S-A;
                                                     its migration chain (14/15 hotplug) changes the file -> the gate refuses -> radio down until reboot
+usr/lib/batman/gate.sh                              runtime — the wireless gate: reads /etc/config/wireless (its hash) and /tmp/.uci, never writes
