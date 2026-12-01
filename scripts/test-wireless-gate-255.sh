@@ -28,9 +28,9 @@ if ! grep -q "$T/rom/etc/init.d/batconverge" "$T/lib/netifd/netifd-wireless.sh";
 	echo "FAIL netifd-wireless.sh has no batconverge check"; exit 1
 fi
 gatestub(){ # <allow|deny|nofunc>
+	# shellcheck disable=SC2016   # $1 in the generated gate.sh is expanded there, not here
 	case "$1" in
 	nofunc) printf 'LEAK=1\n' > "$T/usr/lib/batman/gate.sh" ;;
-	# shellcheck disable=SC2016   # $1 is expanded by the generated gate.sh, not here
 	*) printf 'LEAK=1\nbatman_wireless_gate(){ echo "WGATE $1" >&2; [ "%s" = allow ]; }\n' "$1" > "$T/usr/lib/batman/gate.sh" ;;
 	esac
 }
