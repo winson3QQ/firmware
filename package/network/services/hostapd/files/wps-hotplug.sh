@@ -38,6 +38,10 @@ wps_catch_credentials() {
 	done
 }
 
+# Batman #255 SL-2 (docs/design/255-state-layout.md §6.1): on an image with batconverge nothing writes the wireless
+# at runtime (a change goes through R and a reboot): this button only logs.
+[ -e /rom/etc/init.d/batconverge ] || [ -e /etc/init.d/batconverge ] && { logger -t button "wps ignored: #255 image (wireless changes go through R)"; return 0; }
+
 if [ "$ACTION" = "released" ] && [ "$BUTTON" = "wps" ]; then
 	# If the button was pressed for 3 seconds or more, trigger WPS on
 	# wpa_supplicant only, no matter if hostapd is running or not.  If

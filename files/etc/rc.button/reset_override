@@ -1,6 +1,7 @@
 #!/bin/sh
 # Based on the openwrt rc.button/reset script. Batman (#254 P1): >= 10 s no longer runs `jffs2reset -y` (an overlay
 # wipe re-applies p5 and is not a factory reset; transfer = reflash, U8) — it reboots like the 5 s press.
+# #255 SL-2: the short press no longer calls `ubus call dpp push_button`.
 
 . /etc/diag.sh
 
@@ -16,10 +17,9 @@ timeout)
 	fi
 ;;
 released)
-	if [ "$SEEN" -lt 2 ]
-	then
-		ubus call dpp push_button
-	elif [ "$SEEN" -ge 5 ]
+	# Batman #255 SL-2 (§6.1): a short press no longer starts DPP (dpp-handler writes the wireless; on #255 it never
+	# runs) — nothing happens below 5 s
+	if [ "$SEEN" -ge 5 ]
 	then
 		logger -t button -p daemon.notice "rebooting due to button press (${SEEN}s; Batman: no overlay wipe)"
 		sync
