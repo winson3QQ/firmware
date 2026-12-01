@@ -24,6 +24,11 @@ for f in files:
         u = ((v or {}).get('write') or {}).get('uci') or []
         if 'wireless' in u or '*' in u:
             print(os.path.basename(f), grp, u); bad += 1
+        # the morse driver switch runs a migration that rewrites the wireless: no group may call it
+        for side in ('read', 'write'):
+            ub = ((v or {}).get(side) or {}).get('ubus') or {}
+            if 'switch_wifi_driver' in ub or '*' in ub:
+                print(os.path.basename(f), grp, side, 'ubus', sorted(ub)); bad += 1
 sys.exit(1 if bad else 0)
 PY
 }
@@ -44,4 +49,6 @@ fi
 NC=$(mktemp -d); trap 'rm -rf "$NC"' EXIT
 printf '{"luci-mod-network-config":{"write":{"uci":["network","wireless"]}}}\n' > "$NC/x.json"
 n=$((n + 1)); if judge "$NC" >/dev/null; then echo "FAIL negative control: an ACL writing wireless passed"; f=$((f + 1)); else echo "ok   negative control: an ACL writing wireless is caught"; fi
+rm -f "$NC/x.json"; printf '{"g":{"write":{"ubus":{"switch_wifi_driver":["switch"]}}}}\n' > "$NC/y.json"
+n=$((n + 1)); if judge "$NC" >/dev/null; then echo "FAIL negative control: an ACL granting switch_wifi_driver passed"; f=$((f + 1)); else echo "ok   negative control: an ACL granting switch_wifi_driver is caught"; fi
 echo "TEST-ACL-WIRELESS root=$ROOT cases=$n fails=$f"; [ "$n" -gt 0 ] && [ "$f" = 0 ]

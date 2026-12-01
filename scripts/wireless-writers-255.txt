@@ -1,0 +1,35 @@
+# Every file in the image that may write the wireless uci config, with its disposition (Batman #255 SL-2, design
+# §6.1: at runtime nothing writes the wireless; S11 writes it from R and the wireless gate refuses a changed file).
+# scripts/test-wireless-writers-255.sh fails on a writer that is not listed here. <path> <when> — <why it is safe>
+etc/uci-defaults/94-batman-baseline                 S10 — before S11 (calls meshpoint-1.8.0); S11 overwrites the carried keys
+etc/uci-defaults/96-batman-config-migrate           S10 — restores p5 overrides before S11
+etc/uci-defaults/97_2g_radio_defaults               S10 — before S11
+etc/uci-defaults/98-disable-duplicate-morse-wifi    S10 — before S11
+etc/uci-defaults/99-23.05-reconf                    S10 — before S11
+etc/uci-defaults/99-batman-chanfix                  S10 — exits on a #255 image (tests/sl2/chanfix-255.sh)
+etc/uci-defaults/99-halow-identity                  S10 — before S11
+etc/uci-defaults/99-migrate-beacon-int-config       S10 — before S11
+etc/uci-defaults/99-migrate-morse-wifi-version      S10 — before S11
+etc/uci-defaults/99-migrate-raw-priority-config     S10 — before S11
+etc/uci-defaults/99-migrate-thin_lmac               S10 — before S11
+etc/uci-defaults/99_morse_radio_defaults            S10 — before S11; keeps an existing channel / country (test-morse-defaults-255.sh)
+etc/uci-defaults/99zz-batman-prov-state             S10 — before S11
+etc/uci-defaults/50-smart_manager                   S10 — before S11
+lib/functions/uci-defaults.sh                       S10 — library of the uci-defaults scripts
+etc/hotplug.d/ieee80211/14-morse-migrate-configs    driver load — 47ee: no write on a normal boot, last write before netifd on a new overlay; build 43 counts gate refusals
+etc/hotplug.d/ieee80211/15-morse-wifi-re-enable     driver load — same as 14
+lib/wifi/morse.sh                                   `wifi config` (detect) — adds a missing radio section; same evidence as 14
+lib/wifi/mac80211.uc                                `wifi config` (detect) — same as morse.sh
+lib/netifd/wireless/morse.sh                        netifd handler — writes mesh11sd only, not the wireless
+etc/rc.button/rfkill                                button — idle on a #255 image (test-wireless-buttons-255.sh)
+etc/rc.button/wps                                   button — idle on a #255 image (test-wireless-buttons-255.sh)
+usr/share/ucode/dpp/wizard.uc                       dpp-handler — never started (gate class off), no DPP on reset
+usr/bin/batman-provhelper                           S11 — the one writer (converge)
+usr/bin/halow-setkey                                v1 verbs — refused (EState) on a #255 helper; root shell = S-A
+usr/bin/meshpoint-1.8.0                             S10 — called by 94-batman-baseline only
+usr/bin/openmanetd                                  runtime — patched: wireless writers refuse / skip (board patch 0016)
+usr/share/rpcd/ucode/morse-mode                     rpcd — reads the wireless only
+usr/share/rpcd/ucode/luci                           rpcd — reads the wireless only
+usr/share/rpcd/ucode/meshvisualizer                 rpcd — reads the wireless only
+usr/libexec/rpcd/switch_wifi_driver                 rpcd plugin — no acl.d group grants it (test-acl-wireless-255.sh), root login only = S-A;
+                                                    its migration chain (14/15 hotplug) changes the file -> the gate refuses -> radio down until reboot
