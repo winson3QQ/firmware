@@ -240,6 +240,8 @@ jobs:
           bash scripts/test-wireless-gate-255.sh
           bash scripts/test-morse-defaults-255.sh
           bash scripts/test-wireless-buttons-255.sh
+          bash scripts/test-acl-wireless-255.sh
+          bash scripts/test-acl-wireless-255.sh witness-root
           BATMAN_SRC=feeds/batman/feed/batman-prov/src bash scripts/test-prov-test-gate.sh
           bash scripts/test-rc-button.sh witness-root   # #254 prov-unit-button: the SHIPPED reset buttons never wipe
           # the -wbox steps build-board.sh runs (scripts/lib-wbox.sh), on a fake feed — no build
