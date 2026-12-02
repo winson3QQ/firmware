@@ -14,6 +14,10 @@ ck(){ if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "ok   $1"; else bad=$((bad
 
 ck "rom shadow: root's field is !" "$(awk -F: '$1=="root"{print $2}' "$BF/etc/shadow")" "!"
 ck "rom shadow: exactly one root line" "$(grep -c '^root:' "$BF/etc/shadow")" "1"
+# every line has the 9 shadow fields: an 8-field root line (63f9c9ff "root:!:0:...", one colon lost) is not a valid
+# entry for musl getspnam -> pam_unix "user unknown" -> every PAM login of root fails (openmanetd: Batman #255 S7, 02)
+ck "rom shadow: every line has 9 fields" "$(awk -F: 'NF!=9{print $1}' "$BF/etc/shadow" | tr '
+' ' ')" ""
 ck "config_generate: ttylogin='1'" "$(grep -c "set system.@system\[-1\].ttylogin='1'" "$BF/bin/config_generate")" "1"
 ck "config_generate: no ttylogin='0'" "$(grep -c "ttylogin='0'" "$BF/bin/config_generate")" "0"
 
