@@ -1,0 +1,22 @@
+From: Batman <noreply@batman.invalid>
+Subject: [PATCH] netifd-morse: handler writes its runtime configs root-only (#255)
+
+winson3QQ/Batman#255 (design §9 secret-file permissions; the mac80211 side is 790856cb). The morse handler
+writes the hostapd_s1g / wpa_supplicant_s1g configs (AP / mesh passwords) under /var/run with netifd's umask
+022; both daemons are started by the handler as root, so umask 077 at the top of drv_morse_setup.
+
+Batman-Witness: file lib/netifd/wireless/morse.sh umask 077
+
+--- a/feeds/openmanet/morse-micro/netifd-morse/lib/netifd/wireless/morse.sh	2026-12-01 13:38:45.041886186 +0800
++++ b/feeds/openmanet/morse-micro/netifd-morse/lib/netifd/wireless/morse.sh	2026-12-01 13:38:45.061921169 +0800
+@@ -452,6 +452,10 @@
+ }
+ 
+ drv_morse_setup() {
++	# Batman #255: the hostapd_s1g / wpa_supplicant_s1g configs this writes under /var/run carry the AP / mesh
++	# passwords; netifd runs the handler with umask 022. Both daemons are started by this handler as root, so the
++	# files are made 0600 (root only) from the start.
++	umask 077
+ 	morse_band_override
+ 	json_select config
+ 	json_get_vars \

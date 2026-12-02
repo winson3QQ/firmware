@@ -2,6 +2,10 @@
 
 [ "${ACTION}" = "released" -o -n "${TYPE}" ] || exit 0
 
+# Batman #255 SL-2 (docs/design/255-state-layout.md §6.1): on an image with batconverge nothing writes the wireless
+# at runtime (a change goes through R and a reboot): this button only logs.
+[ -e /rom/etc/init.d/batconverge ] || [ -e /etc/init.d/batconverge ] && { logger -t button "rfkill ignored: #255 image (wireless changes go through R)"; return 0; }
+
 . /lib/functions.sh
 
 rfkill_state=0

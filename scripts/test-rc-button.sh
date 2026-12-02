@@ -4,7 +4,7 @@
 # reset; transfer = reflash). Runs the shipped etc/rc.button/{reset,reset_override} (default: this tree's files/ overlay;
 # CI: the built rootfs) with jffs2reset / reboot / logger / ubus / diag.sh stubbed, per ACTION / SEEN:
 #   reset           released 1 s -> reboot; released 6 s with an overlay -> reboot + a log line, NEVER a wipe
-#   reset_override  released 1 s -> `ubus call dpp push_button`, no reboot; 3 s -> nothing; 6 s -> log + reboot, no jffs2reset
+#   reset_override  released 1 s -> nothing (#255 SL-2: no DPP); 3 s -> nothing; 6 s -> log + reboot, no jffs2reset
 #   both            pressed -> return 5 (the hold timer)
 # Negative control (always run): upstream package/base-files/files/etc/rc.button/reset on the 6 s press calls jffs2reset
 # and must FAIL the same judge. Zero cases = FAIL.
@@ -36,7 +36,7 @@ press "$R" pressed 0;  chk "reset: pressed -> return 5 (hold timer)" '[ "$RC" = 
 press "$R" released 1; chk "reset: short press -> reboot, no wipe" 'has "reboot" && ! wiped'
 press "$R" released 6; chk "reset: 6 s press -> reboot + log line, NEVER a wipe" 'has "reboot" && has "logger" && ! wiped'
 press "$O" pressed 0;  chk "reset_override: pressed -> return 5" '[ "$RC" = 5 ]'
-press "$O" released 1; chk "reset_override: short press -> dpp push_button, no reboot" 'has "ubus call dpp push_button" && ! has "reboot"'
+press "$O" released 1; chk "reset_override: short press -> nothing (no DPP, no reboot; #255 SL-2)" '[ ! -s "$T/calls" ]'
 press "$O" released 3; chk "reset_override: 3 s -> nothing" '[ ! -s "$T/calls" ]'
 press "$O" released 6; chk "reset_override: 6 s -> log + reboot, NEVER a wipe" 'has "reboot" && has "logger" && ! wiped'
 # mutant: the shipped reset whose long press calls /sbin/firstboot -y (an absolute path, another wipe tool) -> caught

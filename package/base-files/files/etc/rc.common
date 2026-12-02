@@ -126,16 +126,31 @@ extra_command "enabled" "Check if service is started on boot"
 
 	. $IPKG_INSTROOT/lib/functions/procd.sh
 	basescript=$(readlink "$initscript")
+	# Batman #255 (docs/design/255-state-layout.md §6.2): on an image with batconverge every procd start / reload
+	# passes the service gate first (init start, procd triggers and hotplug all come through here; gate.sh missing
+	# = refused). In a subshell: the gate's variables never reach the init script. Older images are not gated.
+	_batman_gate() {
+		[ -e "$IPKG_INSTROOT/rom/etc/init.d/batconverge" ] || [ -e "$IPKG_INSTROOT/etc/init.d/batconverge" ] || return 0
+		[ -r "$IPKG_INSTROOT/usr/lib/batman/gate.sh" ] || return 1
+		( . "$IPKG_INSTROOT/usr/lib/batman/gate.sh" && batman_gate "$(basename ${basescript:-$initscript})" )
+	}
+	# The gate sits here, not only in start(): an init that overrides boot() and calls rc_procd itself (dockerd) never
+	# goes through start() (Batman #455, Pi 4: f5 verdict, dockerd started at S99).
 	rc_procd() {
 		local method="set"
 		[ -n "$2" ] && method="add"
+		_batman_gate || return 1
 		procd_open_service "$(basename ${basescript:-$initscript})" "$initscript"
 		"$@"
 		procd_close_service "$method"
+		# asked again once procd has the service: a re-converge that changed the verdict between the first answer and
+		# `service set` stopped nothing (procd had no instance yet); refused now -> the instance just set is killed
+		# (Batman #455 security re-review r3 B MINOR-2)
+		_batman_gate || { procd_kill "$(basename ${basescript:-$initscript})"; return 1; }
 	}
 
 	start() {
-		rc_procd start_service "$@"
+		rc_procd start_service "$@" || return 1
 		if eval "type service_started" 2>/dev/null >/dev/null; then
 			service_started
 		fi
@@ -163,6 +178,7 @@ extra_command "enabled" "Check if service is started on boot"
 	}
 
 	reload() {
+		_batman_gate || return 1
 		if eval "type reload_service" 2>/dev/null >/dev/null; then
 			procd_lock
 			reload_service "$@"

@@ -1,0 +1,174 @@
+From: Batman <noreply@batman.invalid>
+Subject: [PATCH] openmanetd: no runtime wireless writes on a Batman #255 image (SL-2)
+
+winson3QQ/Batman#255 SL-2 (docs/design/255-state-layout.md §6.1, trace §8 N41): at runtime nothing writes the
+wireless; a change goes through Batman's record and a reboot. openmanetd's wireless writers (UpdateRadioSettings,
+the setup wizard, the batmesh1 setup) refuse / skip on an image with batconverge. Added as a package patch.
+
+Batman-Witness: file usr/bin/openmanetd wireless settings on this node are managed by Batman
+--- /dev/null
++++ b/feeds/openmanet/openmanetd/patches/900-batman-255-wireless-managed.patch
+@@ -0,0 +1,163 @@
++Batman #255 SL-2 (winson3QQ/Batman docs/design/255-state-layout.md §6.1): on a Batman image (batconverge in /rom
++or /etc) openmanetd writes no wireless settings at runtime — UpdateRadioSettings and the setup wizard answer
++FailedPrecondition, the batmesh1 setup is skipped. A marker that cannot be looked at counts as present.
++
++diff --git a/internal/batman255/batman255.go b/internal/batman255/batman255.go
++new file mode 100644
++index 0000000..73123ac
++--- /dev/null
+++++ b/internal/batman255/batman255.go
++@@ -0,0 +1,28 @@
+++// Package batman255 is the Batman #255 SL-2 rule (Batman docs/design/255-state-layout.md §6.1) that openmanetd follows
+++// on a Batman image: the wireless settings are written once per boot by Batman's converge from its own record and
+++// checked before any radio comes up; at runtime nothing else writes them. A change goes through Batman's record and a
+++// reboot. openmanetd therefore refuses its wireless-writing calls on such an image.
+++package batman255
+++
+++import (
+++	"errors"
+++	"io/fs"
+++	"os"
+++)
+++
+++// Markers: an image carries Batman's converge when either exists (the /rom copy cannot be removed from the overlay).
+++var Markers = []string{"/rom/etc/init.d/batconverge", "/etc/init.d/batconverge"}
+++
+++// Message is the refusal the caller sees.
+++const Message = "wireless settings on this node are managed by Batman: change them in the Batman app (they apply after a reboot)"
+++
+++// WirelessManaged reports whether openmanetd must not write the wireless; a marker it cannot look at counts as
+++// present (fail closed).
+++func WirelessManaged() bool {
+++	for _, p := range Markers {
+++		if _, err := os.Lstat(p); err == nil || !errors.Is(err, fs.ErrNotExist) {
+++			return true
+++		}
+++	}
+++	return false
+++}
++diff --git a/internal/batman255/batman255_test.go b/internal/batman255/batman255_test.go
++new file mode 100644
++index 0000000..39496de
++--- /dev/null
+++++ b/internal/batman255/batman255_test.go
++@@ -0,0 +1,47 @@
+++package batman255
+++
+++import (
+++	"os"
+++	"path/filepath"
+++	"testing"
+++)
+++
+++// Batman #255 SL-2 (Batman docs/design/255-state-layout.md §6.1): on a Batman image with batconverge (in /rom or
+++// /etc) openmanetd writes no wireless settings at runtime. WirelessManaged reports it; a marker it cannot look at
+++// counts as present (fail closed).
+++func TestWirelessManaged(t *testing.T) {
+++	d := t.TempDir()
+++	rom, etc := filepath.Join(d, "rom-batconverge"), filepath.Join(d, "etc-batconverge")
+++	old := Markers
+++	t.Cleanup(func() { Markers = old })
+++	Markers = []string{rom, etc}
+++	if WirelessManaged() {
+++		t.Fatal("no marker: managed")
+++	}
+++	if err := os.WriteFile(etc, nil, 0o644); err != nil {
+++		t.Fatal(err)
+++	}
+++	if !WirelessManaged() {
+++		t.Fatal("/etc marker: not managed")
+++	}
+++	os.Remove(etc)
+++	if err := os.WriteFile(rom, nil, 0o644); err != nil {
+++		t.Fatal(err)
+++	}
+++	if !WirelessManaged() {
+++		t.Fatal("/rom marker: not managed")
+++	}
+++	os.Remove(rom)
+++	// a marker path that cannot be looked at (ENOTDIR through a file) -> managed (fail closed)
+++	f := filepath.Join(d, "file")
+++	if err := os.WriteFile(f, nil, 0o644); err != nil {
+++		t.Fatal(err)
+++	}
+++	Markers = []string{filepath.Join(f, "x")}
+++	if !WirelessManaged() {
+++		t.Fatal("unreadable marker: not managed")
+++	}
+++	if Message == "" {
+++		t.Fatal("no message for the refusal")
+++	}
+++}
++diff --git a/internal/mgmt/mgmt.go b/internal/mgmt/mgmt.go
++index 8a7abfb..20dfcf4 100644
++--- a/internal/mgmt/mgmt.go
+++++ b/internal/mgmt/mgmt.go
++@@ -2,6 +2,7 @@ package mgmt
++ 
++ import (
++ 	"context"
+++	"github.com/openmanet/openmanetd/internal/batman255"
++ 	"time"
++ 
++ 	"github.com/openmanet/go-alfred"
++@@ -106,7 +107,10 @@ func (m *ManagementConfig) Start(ctx context.Context) {
++ 		m.Log.Error().Err(err).Msg("Failed to configure batman-adv multicast forceflood")
++ 	}
++ 
++-	if err := m.setupBatMesh1Interface(ctx); err != nil {
+++	// Batman #255 SL-2: this writes a wireless interface with the mesh key; on a Batman image it never runs
+++	if batman255.WirelessManaged() {
+++		m.Log.Info().Msg("batmesh1 setup skipped: wireless managed by Batman")
+++	} else if err := m.setupBatMesh1Interface(ctx); err != nil {
++ 		m.Log.Error().Err(err).Msg("Failed to setup batmesh1 interface")
++ 	}
++ 
++diff --git a/internal/openmanet/server/handlers/setup.go b/internal/openmanet/server/handlers/setup.go
++index 7a73aee..9d1f97c 100644
++--- a/internal/openmanet/server/handlers/setup.go
+++++ b/internal/openmanet/server/handlers/setup.go
++@@ -4,6 +4,7 @@ import (
++ 	"context"
++ 	"errors"
++ 	"fmt"
+++	"github.com/openmanet/openmanetd/internal/batman255"
++ 	"math/rand"
++ 	"regexp"
++ 	"slices"
++@@ -740,6 +741,10 @@ func (s *SetupService) rollback(ctx context.Context, snapshot UCISnapshot) {
++ // (CodeUnavailable) or already complete (CodeFailedPrecondition).
++ // The middleware applies the same gate; this is defense-in-depth.
++ func (s *SetupService) checkReapplyGuard(_ context.Context) error {
+++	// Batman #255 SL-2: the wizard writes the wireless; on a Batman image it never runs
+++	if batman255.WirelessManaged() {
+++		return connect.NewError(connect.CodeFailedPrecondition, errors.New(batman255.Message))
+++	}
++ 	if !s.Cfg.GetSetupEnabled() {
++ 		return connect.NewError(connect.CodeUnavailable,
++ 			errors.New("setup wizard is disabled on this device"))
++diff --git a/internal/openmanet/server/handlers/wifi_config.go b/internal/openmanet/server/handlers/wifi_config.go
++index c3ebbb0..8d18be9 100644
++--- a/internal/openmanet/server/handlers/wifi_config.go
+++++ b/internal/openmanet/server/handlers/wifi_config.go
++@@ -2,7 +2,9 @@ package handlers
++ 
++ import (
++ 	"context"
+++	"errors"
++ 	"fmt"
+++	"github.com/openmanet/openmanetd/internal/batman255"
++ 	"strconv"
++ 	"strings"
++ 	"sync"
++@@ -246,6 +248,10 @@ func (s *WifiConfigService) GetRadioSettings(_ context.Context, req *wificonfigv
++ 
++ // UpdateRadioSettings applies new configuration to a radio.
++ func (s *WifiConfigService) UpdateRadioSettings(_ context.Context, req *wificonfigv1.UpdateRadioSettingsRequest) (*wificonfigv1.UpdateRadioSettingsResponse, error) {
+++	// Batman #255 SL-2: on a Batman image the wireless is written only from Batman's record, at boot
+++	if batman255.WirelessManaged() {
+++		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New(batman255.Message))
+++	}
++ 	s.Log.Debug().Str("radio", req.GetRadioName()).Msg("UpdateRadioSettings request received")
++ 
++ 	s.mu.Lock()

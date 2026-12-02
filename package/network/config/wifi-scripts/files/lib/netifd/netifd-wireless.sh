@@ -431,8 +431,22 @@ init_wireless_driver() {
 			data="$1"; shift
 			export __netifd_device="$interface"
 
+			# Batman #255 SL-2 (docs/design/255-state-layout.md §6.1): on an image with batconverge (in /rom, or in
+			# /etc) a radio comes up only when the wireless gate says this boot's verified wireless is still what
+			# netifd reads; gate.sh unreadable or without the function refuses (fail closed). A subshell: the
+			# gate's variables stay out of the handler. Teardown never asks.
+			_batman_wireless_allowed() {
+				[ -e /rom/etc/init.d/batconverge ] || [ -e /etc/init.d/batconverge ] || return 0
+				[ -r /usr/lib/batman/gate.sh ] || return 1
+				( . /usr/lib/batman/gate.sh && command -v batman_wireless_gate >/dev/null && batman_wireless_gate "$1" )
+			}
+
 			add_driver() {
 				[[ "$name" == "$1" ]] || return 0
+				if [ "$cmd" = setup ] && ! _batman_wireless_allowed "$interface"; then
+					wireless_setup_failed BATMAN_GATE
+					return 0
+				fi
 				_wdev_handler "$1" "$cmd"
 			}
 		;;
