@@ -16,7 +16,7 @@ bb_lock(){
 
 # wbox_env_reset — BATMAN_WBOX / BATMAN_PROV_TEST come from --wbox only, never from the calling shell; GO_PKG_TAGS /
 # GOFLAGS from the shell would reach the Go package build too (make takes them from the environment, r3 B-m1).
-wbox_env_reset(){ unset BATMAN_WBOX BATMAN_PROV_TEST GO_PKG_TAGS GOFLAGS; }
+wbox_env_reset(){ unset BATMAN_WBOX BATMAN_PROV_TEST BATMAN_PROV_SE GO_PKG_TAGS GOFLAGS; }
 
 # wbox_normal_check FEED — a normal build refuses a feed that still carries a wbox mutant (a -wbox build killed with
 # SIGKILL never ran its trap; openmanet_setup.sh -i does not reset feeds/batman): any modified, untracked, ignored or
