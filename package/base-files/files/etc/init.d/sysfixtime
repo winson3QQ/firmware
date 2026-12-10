@@ -1,19 +1,22 @@
 #!/bin/sh /etc/rc.common
 # Copyright (C) 2013-2014 OpenWrt.org
+# Batman #174 (Batman docs/design/174-rtc-boot-design-v5.md D3, O6): the system clock is never written to the RTC
+# (no hwclock -w at boot or at stop: a guessed time must not become the RTC's), and the boot floor is the image build
+# time (/usr/share/batman/time-bounds BUILD), not the newest /etc mtime (a second floor nobody could move back).
 
 START=00
 STOP=90
 
 RTC_DEV=/dev/rtc0
 HWCLOCK=/sbin/hwclock
+BOUNDS=/usr/share/batman/time-bounds
 
 boot() {
 	hwclock_load
-	local maxtime="$(find_max_time)"
+	local build="$(build_time)"
 	local curtime="$(date +%s)"
-	if [ $curtime -lt $maxtime ]; then
-		date -s @$maxtime
-		hwclock_save
+	if [ -n "$build" ] && [ "$curtime" -lt "$build" ]; then
+		date -s @$build
 	fi
 }
 
@@ -22,23 +25,13 @@ start() {
 }
 
 stop() {
-	hwclock_save
+	:
 }
 
 hwclock_load() {
 	[ -e "$RTC_DEV" ] && [ -e "$HWCLOCK" ] && $HWCLOCK -s -u -f $RTC_DEV
 }
 
-hwclock_save(){
-	[ -e "$RTC_DEV" ] && [ -e "$HWCLOCK" ] && $HWCLOCK -w -u -f $RTC_DEV && \
-		logger -t sysfixtime "saved '$(date)' to $RTC_DEV"
-}
-
-find_max_time() {
-	local file newest
-
-	for file in $( find /etc -type f ) ; do
-		[ -z "$newest" -o "$newest" -ot "$file" ] && newest=$file
-	done
-	[ "$newest" ] && date -r "$newest" +%s
+build_time() {
+	sed -n 's/^BUILD=\([0-9][0-9]*\)$/\1/p' "$BOUNDS" 2>/dev/null | head -1
 }
