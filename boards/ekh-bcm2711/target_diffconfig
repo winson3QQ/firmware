@@ -59,3 +59,8 @@ CONFIG_PACKAGE_kmod-r8125=y
 CONFIG_PACKAGE_kmod-of-mdio=y
 # Disable ext4 image creation.
 CONFIG_TARGET_ROOTFS_EXT4FS=n
+
+# Batman #174 (docs/design/174-rtc-boot-design-v5.md D1): the DS3231 driver in the image (batclock registers it at
+# S11), and pps-gpio built for the 1PPS work (#395; built only, not loaded by any config)
+CONFIG_PACKAGE_kmod-rtc-ds1307=y
+CONFIG_PACKAGE_kmod-pps-gpio=y
