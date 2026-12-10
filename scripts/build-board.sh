@@ -161,7 +161,9 @@ if [ "$CARD_ONLY" = 0 ]; then
 	# reused as-is (still built by the old Go). Clean every selected Go package whenever that changes.
 	GOV=$(sed -n 's/^GO_DEFAULT_VERSION:=//p' feeds/openmanet/lang/golang/golang-values.mk | head -1)
 	GOSTAMP=logs/go-rules-$BOARD.stamp
-	GOSUM=$( { cat feeds/packages/lang/golang/golang-*.mk feeds/openmanet/lang/golang/golang-*.mk; echo "go-$GOV"; head -1 "staging_dir/hostpkg/lib/go-$GOV/VERSION" 2>/dev/null; } | sha256sum | cut -c1-16)
+	# a fresh tree has no staged Go yet: its VERSION is missing (empty in the hash), not a failure — without `|| true`
+	# set -e -o pipefail ended the build here without a word (#174, first build in a new worktree)
+	GOSUM=$( { cat feeds/packages/lang/golang/golang-*.mk feeds/openmanet/lang/golang/golang-*.mk; echo "go-$GOV"; { head -1 "staging_dir/hostpkg/lib/go-$GOV/VERSION" 2>/dev/null || true; }; } | sha256sum | cut -c1-16)
 	if [ "$(cat "$GOSTAMP" 2>/dev/null)" != "$GOSUM" ]; then
 		GOPKGS=""
 		for d in package/feeds/*/*; do
