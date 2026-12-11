@@ -29,7 +29,8 @@
 #   5 make       (a failed parallel make is retried -j1 V=s: OpenWrt has parallel-build races); the Go
 #                packages are cleaned first when the golang rules or the staged Go changed (#252)
 #   6 manifest   scripts/check-image-manifest.sh (brcmfmac/43455, mm6108, OTS rule per SoC), then
-#                check-go-toolchain.sh: every Go binary in the rootfs built by the tree's own Go (#252)
+#                check-go-toolchain.sh: every Go binary in the rootfs built by the tree's own Go (#252), then
+#                check-kernel-rtc.sh: no RTC_SYSTOHC, the DS3231 OSF backport, rtc-ds1307 built (#174)
 #   7 rootfs     scripts/pick-rootfs.sh: the pristine per-device squashfs the image carries; its stamp
 #                must equal step 4's and its DISTRIB_TARGET this board's SoC. Card AND payload use it.
 #                Every board patch's Batman-Witness must hold in it (scripts/patch-witness.sh, #275).
@@ -160,7 +161,9 @@ if [ "$CARD_ONLY" = 0 ]; then
 	# reused as-is (still built by the old Go). Clean every selected Go package whenever that changes.
 	GOV=$(sed -n 's/^GO_DEFAULT_VERSION:=//p' feeds/openmanet/lang/golang/golang-values.mk | head -1)
 	GOSTAMP=logs/go-rules-$BOARD.stamp
-	GOSUM=$( { cat feeds/packages/lang/golang/golang-*.mk feeds/openmanet/lang/golang/golang-*.mk; echo "go-$GOV"; head -1 "staging_dir/hostpkg/lib/go-$GOV/VERSION" 2>/dev/null; } | sha256sum | cut -c1-16)
+	# a fresh tree has no staged Go yet: its VERSION is missing (empty in the hash), not a failure — without `|| true`
+	# set -e -o pipefail ended the build here without a word (#174, first build in a new worktree)
+	GOSUM=$( { cat feeds/packages/lang/golang/golang-*.mk feeds/openmanet/lang/golang/golang-*.mk; echo "go-$GOV"; { head -1 "staging_dir/hostpkg/lib/go-$GOV/VERSION" 2>/dev/null || true; }; } | sha256sum | cut -c1-16)
 	if [ "$(cat "$GOSTAMP" 2>/dev/null)" != "$GOSUM" ]; then
 		GOPKGS=""
 		for d in package/feeds/*/*; do
@@ -188,6 +191,9 @@ if [ "$CARD_ONLY" = 0 ]; then
 	# #252: every Go program in the image built by the tree's own Go
 	CPU=$([ "$SOC" = bcm2711 ] && echo a72 || echo a53)
 	sh scripts/check-go-toolchain.sh "build_dir/target-aarch64_cortex-${CPU}_musl/root-bcm27xx"
+	# Batman #174 (174-rtc-boot-design-v5 D2, O4): the RTC board's kernel has no SYSTOHC, carries the DS3231 OSF
+	# backport and builds rtc-ds1307; a board without an RTC is skipped by the script itself
+	sh scripts/check-kernel-rtc.sh "$BOARD"
 	[ ! -f "logs/go-rules-$BOARD.stamp.pending" ] || mv "logs/go-rules-$BOARD.stamp.pending" "logs/go-rules-$BOARD.stamp"
 	wbox_stamp_done "$WBSTAMP" "$WBNOW"
 fi
