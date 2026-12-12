@@ -1,0 +1,12 @@
+# Batman #109 — kernel options that later work needs, built in once so the kernel is validated once.
+# None of them changes what the node does today:
+#   * the two detectors only print a trace (BOOTPARAM_HUNG_TASK_PANIC / BOOTPARAM_SOFTLOCKUP_PANIC stay
+#     off: a hung-task panic could fire during an OTA write to a slow card; decide with DV logs);
+#   * the device cgroup is used only by a container started with device rules (#98, #153);
+#   * KERNEL_SECURITY is what AppArmor needs (target/linux/bcm27xx/bcm2711/config-6.6); AppArmor is
+#     compiled in but not in CONFIG_LSM, so it is inactive until a later image asks for it (#98).
+# scripts/check-kernel-109.sh holds the list and checks the built kernel.
+CONFIG_KERNEL_SOFTLOCKUP_DETECTOR=y
+CONFIG_KERNEL_DETECT_HUNG_TASK=y
+CONFIG_KERNEL_CGROUP_DEVICE=y
+CONFIG_KERNEL_SECURITY=y

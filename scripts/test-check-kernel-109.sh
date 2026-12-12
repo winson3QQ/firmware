@@ -42,11 +42,14 @@ out=$(sh "$C" --config "$T/none" 2>&1); [ $? = 2 ] && { pass=$((pass+1)); echo "
 out=$(cd "$T" && sh "$C" ekh-bcm2711 2>&1); [ $? = 2 ] && { pass=$((pass+1)); echo "ok   no build tree is rc 2"; } || { bad=$((bad+1)); echo "BAD  no build tree: $out"; }
 # the source carries what the check asks for (a rename on one side shows here, before a 2 h build)
 for s in SOFTLOCKUP_DETECTOR DETECT_HUNG_TASK CGROUP_DEVICE SECURITY; do
-	grep -qx "CONFIG_KERNEL_$s=y" "$FW/boards/ekh-bcm2711/security_diffconfig" && { pass=$((pass+1)); echo "ok   diffconfig has KERNEL_$s"; } || { bad=$((bad+1)); echo "BAD  security_diffconfig lacks CONFIG_KERNEL_$s=y"; }
+	grep -qx "CONFIG_KERNEL_$s=y" "$FW/boards/common_extras/security_diffconfig" && { pass=$((pass+1)); echo "ok   diffconfig has KERNEL_$s"; } || { bad=$((bad+1)); echo "BAD  common_extras/security_diffconfig lacks CONFIG_KERNEL_$s=y"; }
 done
 for s in MD BLK_DEV_DM DM_VERITY DM_INIT DM_CRYPT SECURITY_APPARMOR; do
 	grep -qx "CONFIG_$s=y" "$FW/target/linux/bcm27xx/bcm2711/config-6.6" && { pass=$((pass+1)); echo "ok   target config has $s"; } || { bad=$((bad+1)); echo "BAD  bcm2711 config-6.6 lacks CONFIG_$s=y"; }
 done
+# openmanet_setup.sh refuses a board diffconfig that is not a symlink into common_extras ("is not a symlink; aborting")
+m=$(git -C "$FW" ls-files -s boards/ekh-bcm2711/security_diffconfig 2>/dev/null | cut -c1-6)
+[ "$m" = 120000 ] && { pass=$((pass+1)); echo "ok   the board's security_diffconfig is a symlink in git"; } || { bad=$((bad+1)); echo "BAD  boards/ekh-bcm2711/security_diffconfig is mode '$m' in git, want 120000 (a symlink)"; }
 echo "check-kernel-109: $pass ok, $bad bad"
-[ "$bad" = 0 ] && [ "$pass" -ge 29 ] || { echo FAIL; exit 1; }
+[ "$bad" = 0 ] && [ "$pass" -ge 30 ] || { echo FAIL; exit 1; }
 echo PASS

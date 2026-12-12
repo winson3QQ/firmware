@@ -11,7 +11,7 @@
 #   CGROUP_DEVICE                                    device rules for payload containers (#98, #153)
 #   SECURITY SECURITY_APPARMOR                       AppArmor compiled in (#98)
 # Must NOT be =y:
-#   BOOTPARAM_HUNG_TASK_PANIC BOOTPARAM_SOFTLOCKUP_PANIC   the detectors only report (see security_diffconfig)
+#   BOOTPARAM_HUNG_TASK_PANIC BOOTPARAM_SOFTLOCKUP_PANIC   the detectors only report (see boards/common_extras/security_diffconfig)
 # CONFIG_LSM must not name apparmor: compiled in, not active.
 # Exit 0 = ok, 1 = a check failed, 2 = cannot check (nothing to look at never passes).
 set -u
