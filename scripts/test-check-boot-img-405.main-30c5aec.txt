@@ -1,0 +1,32 @@
+BAD  the good image passes — want rc 0 /-/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G1 one byte of boot.img changed after signing — want rc 1 /sig|signature|sha/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G1 boot.sig's sha256 line is not boot.img's — want rc 1 /sig|sha/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G1 signed by another key — want rc 1 /sig|signature|key/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G2 boot.img is 47 MiB, not 48 — want rc 1 /48|size|bytes/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G3 an extra file cmdline.txt — want rc 1 /cmdline.txt|not allowed|allow/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G3 an extra file partuuid.txt — want rc 1 /partuuid.txt|not allowed|allow/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G3 an extra file pieeprom.upd — want rc 1 /pieeprom.upd|not allowed|allow/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G3 an extra file pieeprom.sig — want rc 1 /pieeprom.sig|not allowed|allow/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G3 an extra file recovery.bin — want rc 1 /recovery.bin|not allowed|allow/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G3 an extra file autoboot.txt — want rc 1 /autoboot.txt|not allowed|allow/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G3 an extra file tryboot.txt — want rc 1 /tryboot.txt|not allowed|allow/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G3 an extra file notes.txt — want rc 1 /notes.txt|not allowed|allow/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G3 an extra file in overlays/ that is not .dtbo — want rc 1 /not allowed|allow/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G4 kernel8.img missing — want rc 1 /kernel8.img/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G4 start4.elf missing — want rc 1 /start4.elf/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G4 fixup4.dat missing — want rc 1 /fixup4.dat/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G4 bcm2711-rpi-4-b.dtb missing — want rc 1 /bcm2711-rpi-4-b.dtb/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G5 cmdline-a carries batman_bypass=1 — want rc 1 /cmdline/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G5 cmdline-b carries init=/bin/sh — want rc 1 /cmdline/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G5 cmdline-a points at slot B's root — want rc 1 /cmdline/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G5 cmdline-b says batman_slot=A — want rc 1 /cmdline/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G5 cmdline-a with a trailing space — want rc 1 /cmdline/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G6 config.txt without [boot_partition=2] — want rc 1 /boot_partition|config/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G6 config.txt names partition 3 for slot B — want rc 1 /boot_partition|config/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G6 config.txt has a plain cmdline= outside the sections — want rc 1 /cmdline|config/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  G7 kernel without CONFIG_PANIC_TIMEOUT=1 — want rc 1 /PANIC_TIMEOUT/, got rc 2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file|
+BAD  a missing boot.img: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file
+BAD  G8 two builds a second apart are byte-identical — rc 2/2: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/make-boot-img.sh: No such file
+BAD  G8 boot-key line — got: none
+BAD  G8 the builder's output passes the gate: sh: 0: cannot open /mnt/c/src/v203/firmware/scripts/check-boot-img-405.sh: No such file
+BOOT-IMG-GATE 0 passed, 31 failed
