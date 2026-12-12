@@ -29,6 +29,11 @@ on:
         required: false
         type: string
         default: ''
+      checks_only:
+        description: 'Stop after the checks that need no compile (board patch gate, source gates, config lock, stamp). Batman #108.'
+        required: false
+        type: boolean
+        default: false
     secrets:
       USIGN_PRIVATE_KEY:
         description: 'usign private key used to sign package indexes. Optional; an ephemeral key is generated when absent.'
@@ -50,6 +55,7 @@ jobs:
           fetch-depth: 0
 
       - name: Free up disk space
+        if: ${{ !inputs.checks_only }}
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
@@ -66,7 +72,10 @@ jobs:
             libnl-genl-3-dev libgps-dev libcap-dev pkg-config libopus-dev \
             libopusfile-dev portaudio19-dev net-tools libpcre3-dev libpcre3 upx-ucl
 
+      # not with checks_only: that run downloads nothing, and saving its empty dl/ under this key would
+      # leave the next full build with a cache hit and no downloads
       - name: Setup cache
+        if: ${{ !inputs.checks_only }}
         uses: actions/cache@v5
         with:
           path: |
@@ -106,6 +115,10 @@ jobs:
           # shellcheck disable=SC2086  # the recipe is a word list on purpose
           ./scripts/openmanet_setup.sh -i $R
 
+      # Batman #108: the pin / gate decisions of build-pr-bcm2711.yml, every case (needs no build)
+      - name: PR verdict self-test (#108)
+        run: bash scripts/test-ci-pr-verdict.sh
+
       # #275: every patches/<board>/*.patch must actually be applied in feeds/ (same gate as
       # build-board.sh) — a board patch that silently did not apply shipped rc2 without the #263 fix.
       - name: Board patch gate (#275)
@@ -137,8 +150,10 @@ jobs:
           sh scripts/stamp-batman-build.sh "${{ inputs.board }}"
           cat files/etc/batman-build
 
+      # Batman #108: with checks_only the job ends here. Every step below needs the compiled tree and
+      # carries `!inputs.checks_only`; a new step below this line needs it too.
       - name: Install package signing key
-        if: inputs.releasepackages
+        if: ${{ !inputs.checks_only && (inputs.releasepackages) }}
         env:
           USIGN_PRIVATE_KEY: ${{ secrets.USIGN_PRIVATE_KEY }}
           USIGN_PUBLIC_KEY: ${{ secrets.USIGN_PUBLIC_KEY }}
@@ -165,10 +180,12 @@ jobs:
           echo "Installed persistent package signing key."
 
       - name: Download dependencies
+        if: ${{ !inputs.checks_only }}
         run: |
           make download -j$(nproc)
 
       - name: Build firmware
+        if: ${{ !inputs.checks_only }}
         shell: bash
         run: |
           set -o pipefail
@@ -176,6 +193,7 @@ jobs:
           echo "Build completed for ${{ inputs.board }}"
 
       - name: Check build output
+        if: ${{ !inputs.checks_only }}
         run: |
           ls -lah bin/targets/${{ inputs.target }}/${{ inputs.subtarget }}/
           echo "=== Images created ==="
@@ -184,6 +202,7 @@ jobs:
           find bin/targets/${{ inputs.target }}/${{ inputs.subtarget }}/ -name "*.buildinfo"
 
       - name: Prepare artifacts
+        if: ${{ !inputs.checks_only }}
         run: |
           mkdir -p artifacts/${{ inputs.board }}
           cp bin/targets/${{ inputs.target }}/${{ inputs.subtarget }}/*.img.gz artifacts/${{ inputs.board }}/ 2>/dev/null || true
@@ -197,7 +216,7 @@ jobs:
       # #209 S4-6: HARD gate (no continue-on-error) — an image without brcmfmac/43455, mm6108 or the
       # batman packages must not ship (1.4.12 stranded a node after OTA). Only the BUILT manifest counts.
       - name: Image manifest gate (#209)
-        if: inputs.board == 'ekh-bcm2711' || inputs.board == 'ekh-bcm2710'
+        if: ${{ !inputs.checks_only && (inputs.board == 'ekh-bcm2711' || inputs.board == 'ekh-bcm2710') }}
         shell: bash
         run: |
           set -eu
@@ -208,7 +227,7 @@ jobs:
 
       # #209 S5: the stamp INSIDE the built rootfs must be the one this job wrote (board + commits).
       - name: Stamp in rootfs (#209)
-        if: inputs.board == 'ekh-bcm2711' || inputs.board == 'ekh-bcm2710'
+        if: ${{ !inputs.checks_only && (inputs.board == 'ekh-bcm2711' || inputs.board == 'ekh-bcm2710') }}
         shell: bash
         run: |
           set -eu
@@ -257,7 +276,7 @@ jobs:
       # continue-on-error and a green build could ship no payload.
       # A/B cards: Pi 4 (ekh-bcm2711) and Pi 3A+ (ekh-bcm2710, #209).
       - name: Build A/B OTA payload (#89)
-        if: inputs.board == 'ekh-bcm2711' || inputs.board == 'ekh-bcm2710'
+        if: ${{ !inputs.checks_only && (inputs.board == 'ekh-bcm2711' || inputs.board == 'ekh-bcm2710') }}
         shell: bash
         run: |
           set -eux
@@ -300,6 +319,7 @@ jobs:
           ls -lah "artifacts/${{ inputs.board }}"
 
       - name: Upload build artifacts
+        if: ${{ !inputs.checks_only }}
         uses: actions/upload-artifact@v7
         with:
           name: firmware-${{ inputs.board }}
@@ -308,7 +328,7 @@ jobs:
           retention-days: 5
 
       - name: Upload target packages
-        if: inputs.releasepackages
+        if: ${{ !inputs.checks_only && (inputs.releasepackages) }}
         uses: actions/upload-artifact@v7
         with:
           name: packages-targets-${{ inputs.target }}--${{ inputs.subtarget }}
@@ -317,7 +337,7 @@ jobs:
           retention-days: 1
 
       - name: Upload arch packages
-        if: inputs.releasepackages && inputs.cpu_arch != ''
+        if: ${{ !inputs.checks_only && (inputs.releasepackages && inputs.cpu_arch != '') }}
         uses: actions/upload-artifact@v7
         with:
           name: packages-arch-${{ inputs.cpu_arch }}
@@ -326,7 +346,7 @@ jobs:
           retention-days: 1
 
       - name: Upload build log on failure
-        if: failure()
+        if: ${{ !inputs.checks_only && (failure()) }}
         uses: actions/upload-artifact@v7
         with:
           name: build-log-${{ inputs.board }}
