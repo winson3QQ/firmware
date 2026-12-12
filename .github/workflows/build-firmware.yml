@@ -119,6 +119,10 @@ jobs:
       - name: PR verdict self-test (#108)
         run: bash scripts/test-ci-pr-verdict.sh
 
+      # Batman #109: the kernel-option check on fixtures, and that the source carries each option (needs no build)
+      - name: Kernel options self-test (#109)
+        run: bash scripts/test-check-kernel-109.sh
+
       # #275: every patches/<board>/*.patch must actually be applied in feeds/ (same gate as
       # build-board.sh) — a board patch that silently did not apply shipped rc2 without the #263 fix.
       - name: Board patch gate (#275)
@@ -191,6 +195,12 @@ jobs:
           set -o pipefail
           make -j$(nproc) V=s 2>&1 | tee build.log
           echo "Build completed for ${{ inputs.board }}"
+
+      # Batman #109: the BUILT kernel has dm-verity / dm-crypt / the detectors / the device cgroup / AppArmor
+      # built in, no panic-on-hang, and AppArmor not in CONFIG_LSM
+      - name: Kernel options in the built kernel (#109)
+        if: ${{ !inputs.checks_only && inputs.board == 'ekh-bcm2711' }}
+        run: sh scripts/check-kernel-109.sh "${{ inputs.board }}"
 
       - name: Check build output
         if: ${{ !inputs.checks_only }}

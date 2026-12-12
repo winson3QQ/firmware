@@ -194,6 +194,7 @@ if [ "$CARD_ONLY" = 0 ]; then
 	# Batman #174 (174-rtc-boot-design-v5 D2, O4): the RTC board's kernel has no SYSTOHC, carries the DS3231 OSF
 	# backport and builds rtc-ds1307; a board without an RTC is skipped by the script itself
 	sh scripts/check-kernel-rtc.sh "$BOARD"
+	sh scripts/check-kernel-109.sh "$BOARD"   # Batman #109: dm-verity / detectors / device cgroup / AppArmor built in
 	[ ! -f "logs/go-rules-$BOARD.stamp.pending" ] || mv "logs/go-rules-$BOARD.stamp.pending" "logs/go-rules-$BOARD.stamp"
 	wbox_stamp_done "$WBSTAMP" "$WBNOW"
 fi
