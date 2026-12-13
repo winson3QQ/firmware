@@ -88,6 +88,7 @@ if [ $r1 = 0 ] && [ $r2 = 0 ] && cmp -s "$T/o1/boot.img" "$T/o2/boot.img" && cmp
 else bad=$((bad+1)); echo "BAD  G8 two builds a second apart are byte-identical — rc $r1/$r2: $(echo "$o1" | tail -1)"; fi
 kp=$(openssl rsa -in "$T/dev.pem" -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)
 if grep -qx "boot-key=$kp" <<< "$o1"; then pass=$((pass+1)); echo "ok   G8 prints boot-key=<sha256 of the public key>"; else bad=$((bad+1)); echo "BAD  G8 boot-key line — got: $(echo "$o1" | grep boot-key || echo none)"; fi
+printf 'CONFIG_ARM64=y\nCONFIG_PANIC_TIMEOUT=1\n' > "$T/kconfig"   # the G7 case above left PANIC_TIMEOUT=0 here
 if [ -f "$T/o1/boot.img" ] && cp "$T/o1/boot.img" "$T/b.img" && cp "$T/o1/boot.sig" "$T/b.sig" && gate >/dev/null; then pass=$((pass+1)); echo "ok   G8 the builder's output passes the gate (cmdline.txt and partuuid.txt dropped, cmdlines written)"
 else bad=$((bad+1)); echo "BAD  G8 the builder's output passes the gate: $(gate 2>&1 | tail -1)"; fi
 
