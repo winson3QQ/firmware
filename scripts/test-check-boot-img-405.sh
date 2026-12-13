@@ -62,6 +62,8 @@ for f in cmdline.txt partuuid.txt pieeprom.upd pieeprom.sig recovery.bin autoboo
 	t 1 "G3 an extra file $f" "$f|not allowed|allow" "src:echo x > $f"
 done
 t 1 "G3 an extra file in overlays/ that is not .dtbo" "not allowed|allow" 'src:echo x > overlays/evil.sh'
+t 0 "G3 the build's two licence texts (COPYING.linux, LICENCE.broadcom) are allowed" - 'src:echo gpl > COPYING.linux; echo bcm > LICENCE.broadcom'
+t 1 "G3 a licence-like name that is not one of the two" "not allowed|allow" 'src:echo x > LICENCE.other'
 # ---- G4 the four files that must be there (E10: without start4.elf the bootloader hangs)
 for f in kernel8.img start4.elf fixup4.dat bcm2711-rpi-4-b.dtb; do t 1 "G4 $f missing" "$f" "src:rm $f"; done
 # ---- G5 the two cmdlines, byte for byte

@@ -11,7 +11,9 @@
 #   G1 boot.sig's first line is sha256(boot.img), its rsa2048 line verifies boot.img under --pubkey
 #   G2 boot.img is exactly img_bytes (ab-layout) and at most the 180 MB ramdisk limit
 #   G3 every file is on the allow-list: config.txt distroconfig.txt cmdline-a.txt cmdline-b.txt kernel8.img
-#      start4*.elf fixup4*.dat bcm2711-*.dtb overlays/*.dtbo overlays/README
+#      start4*.elf fixup4*.dat bcm2711-*.dtb overlays/*.dtbo overlays/README, and the two licence texts the build puts
+#      on the boot partition (COPYING.linux, LICENCE.broadcom: the bootloader never reads them; the Broadcom firmware
+#      licence asks to be carried with the firmware — found on the first real build, 2026-12-13)
 #   G4 kernel8.img start4.elf fixup4.dat bcm2711-rpi-4-b.dtb are there
 #   G5 cmdline-a.txt / cmdline-b.txt are byte for byte "<cmdline_common> root=PARTUUID=<guid_x> batman_slot=<X>\n"
 #   G6 config.txt has [boot_partition=<fw_a>] cmdline=cmdline-a.txt and [boot_partition=<fw_b>] cmdline=cmdline-b.txt,
@@ -66,7 +68,7 @@ done < "$W/ls"
 while IFS= read -r p; do
 	l=$(printf '%s' "$p" | tr 'A-Z' 'a-z')
 	case "$l" in
-	config.txt|distroconfig.txt|cmdline-a.txt|cmdline-b.txt|kernel8.img) ;;
+	config.txt|distroconfig.txt|cmdline-a.txt|cmdline-b.txt|kernel8.img|copying.linux|licence.broadcom) ;;
 	start4*.elf|fixup4*.dat|bcm2711-*.dtb) case "$l" in */*) fail "G3 $p is not allowed (not at the top)" ;; esac ;;
 	overlays/*.dtbo|overlays/readme) case "${l#overlays/}" in */*) fail "G3 $p is not allowed (nested)" ;; esac ;;
 	*) fail "G3 $p is not allowed in boot.img (allow-list)" ;;
