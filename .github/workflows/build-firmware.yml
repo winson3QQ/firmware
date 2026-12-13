@@ -119,6 +119,12 @@ jobs:
       - name: PR verdict self-test (#108)
         run: bash scripts/test-ci-pr-verdict.sh
 
+      # Batman #405: the boot.img format gate and its one producer, every rule (needs no build; FAT tools only)
+      - name: boot.img gate and builder self-test (Batman #405)
+        run: |
+          sudo apt-get install -y -qq dosfstools mtools
+          bash scripts/test-check-boot-img-405.sh
+
       # #275: every patches/<board>/*.patch must actually be applied in feeds/ (same gate as
       # build-board.sh) — a board patch that silently did not apply shipped rc2 without the #263 fix.
       - name: Board patch gate (#275)
