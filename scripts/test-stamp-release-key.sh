@@ -77,6 +77,25 @@ mk rel
 ck rel-without-R "$(run)" 1
 grep -q "release root R" $T/out && ck rel-without-R-why ok ok || ck rel-without-R-why "$(cat $T/out)" "names R"
 ck rel-bench "$(run --bench T)" 1
+# Batman #405 §2.7: --rel (release-build.yml) takes version and N from BATMAN_REL_RELEASE / BATMAN_REL_BUILD_N only
+mk wsl
+ck relflag-without-keys "$(run --rel)" 1
+grep -q "BATMAN_REL_RELEASE" $T/out && ck relflag-without-keys-why ok ok || ck relflag-without-keys-why "$(cat $T/out)" "names the keys"
+printf 'BATMAN_REL_RELEASE=2.0.3\nBATMAN_REL_BUILD_N=x\n' >> $T/fw/batman-release.env; (cd $T/fw && git add -A && git -c user.email=x@x -c user.name=x commit -qm n)
+ck relflag-bad-n "$(run --rel)" 1
+mk wsl
+printf 'BATMAN_REL_RELEASE=2.0.3\nBATMAN_REL_BUILD_N=2\n' >> $T/fw/batman-release.env
+mkdir -p $T/fw/keys && echo 04abcd > $T/fw/keys/release-root.pub && echo 3 > $T/fw/keys/release-min-serial
+(cd $T/fw && git add -A && git -c user.email=x@x -c user.name=x commit -qm rel)
+ck relflag-rc "$(run --rel)" 0
+case "$(st BATMAN_VERSION)" in 2.0.3-rel.2+*) ck relflag-version ok ok ;; *) ck relflag-version "$(st BATMAN_VERSION)" "2.0.3-rel.2+*" ;; esac
+ck relflag-channel "$(st BATMAN_CHANNEL)" rel
+ck relflag-key "$(key)" 04abcd
+ck relflag-plain-is-wsl "$(run)" 0
+ck relflag-plain-channel "$(st BATMAN_CHANNEL)" wsl
+ck relflag-with-value "$(run --rel 1)" 1
+ck relflag-bench "$(run --bench T --rel)" 1
+mk rel
 mkdir -p $T/fw/keys && echo 04abcd > $T/fw/keys/release-root.pub && echo 3 > $T/fw/keys/release-min-serial
 ck rel-rc "$(run)" 0
 ck rel-key "$(key)" 04abcd
