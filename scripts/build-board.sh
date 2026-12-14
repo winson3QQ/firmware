@@ -39,7 +39,7 @@
 #                Every board patch's Batman-Witness must hold in it (scripts/patch-witness.sh, #275).
 #   8 payload    scripts/local-ab-tar.sh -> the sysupgrade A/B payload (+ boot files kept for the card)
 #   9 card       (--card-only, root) feeds/batman/scripts/build-ab-image.sh + tests/ab-card-invariants.sh
-#  10 out        $OUT_ROOT/<version>/<board>/ with SHA256SUMS
+#  10 out        $OUT_ROOT/<version>[-se]/<board>/ with SHA256SUMS (-se: a chip image, --se)
 set -euo pipefail
 
 BOARD=${1:-}; shift || true
@@ -206,7 +206,10 @@ fi
 
 [ -f "$STAMP" ] || { echo "no $STAMP — build this board first (without --card-only)" >&2; exit 1; }
 VER=$(sed -n 's/^BATMAN_VERSION=//p' "$STAMP")
-OUTD=$OUT_ROOT/$VER/$BOARD
+# #255 review: a chip image (--se) and a file image of one commit share the version string; their artifacts get
+# different names (-se) so one cannot overwrite or be mistaken for the other
+VERK=$VER${SE:+-se}
+OUTD=$OUT_ROOT/$VERK/$BOARD
 
 say "7 rootfs (the one file both the card and the OTA payload carry)"
 ROOTSQ=$(sh scripts/pick-rootfs.sh "$BOARD")
@@ -234,6 +237,9 @@ if [ -n "$SE" ]; then
 else
 	[ "${SEN:-0}" = 0 ] || { echo "the helper in this rootfs carries the chip backend but --se was not given (a chip image is built and carded with --se)" >&2; rm -rf "$WR"; exit 1; }
 fi
+# #255 review: the stamp names the chip backend exactly when the helper carries it
+if [ "${SEN:-0}" -gt 0 ]; then grep -qx 'BATMAN_PROV_BACKEND=se' "$WR/r/etc/batman-build"; else ! grep -q '^BATMAN_PROV_BACKEND=' "$WR/r/etc/batman-build"; fi \
+	|| { echo "/etc/batman-build disagrees with the helper about the chip backend (SEN=${SEN:-0}):" >&2; grep '^BATMAN_PROV_BACKEND' "$WR/r/etc/batman-build" >&2; rm -rf "$WR"; exit 1; }
 echo "chip backend in the helper: $([ -n "$SE" ] && echo yes || echo no) (--se)"
 # #254 P3 §3.7.2: the release root key is the one this build kind may carry (rel = R, bench = T, else none)
 bash scripts/check-release-key-gate.sh "$WR/r" || { rm -rf "$WR"; exit 1; }
@@ -243,17 +249,17 @@ if [ "$CARD_ONLY" = 0 ]; then
 	say "8 A/B payload"
 	BOOTDIR_OUT=$BOOTDIR sh scripts/local-ab-tar.sh "$TOP" "$BOARD"
 	mkdir -p "$OUTD"
-	cp "$BT/ab-payload-$BOARD.tar.gz" "$OUTD/batman-$VER-$BOARD-ab-payload.tar.gz"
-	cp "$MAN" "$OUTD/batman-$VER-$BOARD.manifest"
+	cp "$BT/ab-payload-$BOARD.tar.gz" "$OUTD/batman-$VERK-$BOARD-ab-payload.tar.gz"
+	cp "$MAN" "$OUTD/batman-$VERK-$BOARD.manifest"
 	cp "$STAMP" "$OUTD/batman-build.txt"
-	tar xzf "$OUTD/batman-$VER-$BOARD-ab-payload.tar.gz" -O root.squashfs | cmp -s - "$ROOTSQ" \
+	tar xzf "$OUTD/batman-$VERK-$BOARD-ab-payload.tar.gz" -O root.squashfs | cmp -s - "$ROOTSQ" \
 		|| { echo "the payload's root.squashfs is not $ROOTSQ" >&2; exit 1; }
 	echo "payload root.squashfs == $ROOTSQ"
 else
 	say "9 card image + invariants"
 	[ "$(id -u)" = 0 ] || { echo "--card-only needs root (losetup/mount/mkfs)" >&2; exit 1; }
 	[ -d "$OUTD" ] && [ -d "$BOOTDIR" ] || { echo "no $OUTD or $BOOTDIR — run the build (without --card-only) first" >&2; exit 1; }
-	CARDIMG="$OUTD/batman-$VER-$BOARD-ab.img"
+	CARDIMG="$OUTD/batman-$VERK-$BOARD-ab.img"
 	# root-owned copy of the boot files: build-ab-image.sh (Batman <= 61996cc) copies them onto the FAT
 	# boot slots with `cp -a`, which fails ("preserve ownership") for files the tree owner extracted.
 	BD=$(mktemp -d); trap 'rm -rf "$BD"' EXIT; cp -r "$BOOTDIR"/. "$BD"/
