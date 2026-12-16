@@ -3,12 +3,15 @@
 # (Batman docs/design/254-h23-harness.md §4.1.3, §15.4). Reads the extracted rootfs (build-board.sh step 7, CI).
 #
 # Without WBOX_NAME (a normal build): the image must carry NO test seam at all —
-#   helper built without -tags prov_test; no marker string; the word "killpoint" nowhere in the helper;
+#   helper built without -tags prov_test; no marker string; the word "killpoint" and the chip's "se-fail seam"
+#   nowhere in the helper;
 #   no BATMAN_WBOX= in /etc/batman-build; no wbox witness string anywhere in the rootfs.
 # With WBOX_NAME (build-board.sh --wbox NAME): the variant, and ONLY that variant, is in THIS rootfs —
 #   BATMAN_WBOX=NAME and a .dirty.wbox-NAME version; its witness string present and no other variant's;
-#   a prov_test variant's helper carries the marker AND the armed-killpoint format literal (the seam was compiled
-#   in, not left in a _test.go file); a release variant's Go helper carries no seam at all (same rules as a normal
+#   a prov_test variant's helper carries the marker; a chip prov_test helper (-tags prov_se,prov_test) also carries
+#   the se-fail seam's log literal "se-fail seam: the next" (the seam was compiled in, not left in a _test.go file).
+#   (Batman #255 batch 3: the armed-killpoint literal was the proof until Batman #559 removed the killpoints; a file
+#   prov_test helper now has no seam but the marker and the seam directory, so the marker is all there is to see); a release variant's Go helper carries no seam at all (same rules as a normal
 #   build); an init mutant is enabled (etc/rc.d/S??wbox-*); the node-side product gate (batman-slot wbox_gate_self /
 #   wbox_gate_target, autocommit WBOX_STATE / WBOX-NOCOMMIT) is in the image.
 # Any input that cannot be read is a FAIL, never a pass.
@@ -64,6 +67,7 @@ noseam(){
 	[ "$(cnt BATMAN_PROV_TEST_BUILD_7f3a)" = 0 ] || fail "$1: helper carries the prov_test marker"
 	[ "$(cnt killpoint)" = 0 ] || fail "$1: helper carries killpoint strings ($(cnt killpoint))"
 	[ "$(cnt 'claim-after-persist\|claim-before-shadow')" = 0 ] || fail "$1: helper carries killpoint point names"
+	[ "$(cnt 'se-fail seam')" = 0 ] || fail "$1: helper carries the se-fail seam"
 }
 
 # #254 P2 (Batman docs/design/254-p2-impl.md §9): batman-provd in its release shape — no prov_test switch or frame
@@ -94,7 +98,7 @@ if [ -z "$NAME" ]; then
 	noseam "normal build"
 	# the whole rootfs, not only /usr/bin/batman-provhelper: a prov_test binary under another name or path is caught
 	# too (security review F3). grep rc 2 (a file it could not read) = FAIL, not "none".
-	for pat in BATMAN_PROV_TEST_BUILD_7f3a 'killpoint [^ ]*: armed'; do
+	for pat in BATMAN_PROV_TEST_BUILD_7f3a 'killpoint [^ ]*: armed' 'se-fail seam: the next'; do
 		hit=$(cd "$R" && grep -rlaE -- "$pat" . 2>/dev/null); rc=$?
 		[ $rc -le 1 ] || fail "cannot scan the rootfs for test seams (grep rc $rc)"
 		[ -z "$hit" ] || fail "normal build: rootfs carries a test seam ($pat) in: $(echo $hit | cut -c1-200)"
@@ -135,7 +139,9 @@ case "$TAG" in
 		[ "$ISGO" = 1 ] || fail "prov_test variant but the helper is not a Go binary"
 		case ",$TAGS," in *,prov_test,*) ;; *) fail "prov_test variant but helper tags=[$TAGS]" ;; esac
 		[ "$(cnt BATMAN_PROV_TEST_BUILD_7f3a)" -ge 1 ] || fail "prov_test variant without the marker"
-		[ "$(cnt 'killpoint .*: armed')" -ge 1 ] || fail "prov_test variant without the armed-killpoint literal (seam not compiled in)"
+		case ",$TAGS," in *,prov_se,*)
+			[ "$(cnt 'se-fail seam: the next')" -ge 1 ] || fail "chip prov_test variant without the se-fail seam literal (seam not compiled in)" ;;
+		esac
 		;;
 	release) [ "$ISGO" = 0 ] || noseam "release variant $NAME" ;;   # a shell-script helper (helper-exit1) has no tags
 	*) fail "helpers.list tag '$TAG' for $NAME (want prov_test or release)" ;;
