@@ -1,8 +1,10 @@
 #!/bin/bash
 # test-prov-test-gate.sh — self-test of scripts/check-prov-test-gate.sh: every case must PASS, or FAIL for the
 # listed reason (a FAIL for another reason is BAD: it would hide that the listed check is gone).
-# Builds real arm64 helpers (-s -w -trimpath, like OpenWrt) from BATMAN_SRC: release, prov_test, and mutants:
-#   h-mut   prov_test build whose seam stayed in a _test.go file (marker, no armed literal)
+# Builds real arm64 helpers (-s -w -trimpath, like OpenWrt) from BATMAN_SRC: release, prov_test, chip prov_test
+# (prov_se,prov_test), and mutants:
+#   h-semut chip prov_test build whose se-fail seam stayed in a _test.go file (marker, no se-fail literal)
+#   h-sef   release build that carries the se-fail seam string only
 #   h-mark  release build that carries the marker string only
 #   h-kp    release build that carries a "killpoint" string only
 #   h-names release build that carries a point name only; h-nomark prov_test build without the marker
@@ -10,11 +12,12 @@
 set -u
 FW=$(cd "$(dirname "$0")/.." && pwd); G=$FW/scripts/check-prov-test-gate.sh
 SRC=${BATMAN_SRC:?BATMAN_SRC = a batman-prov/src with the seam package}
-# the pinned Batman must carry the P1b seams (seam/points.go + seam/seam_provtest.go): an older pin cannot build the
-# helpers this test needs. Say so plainly instead of failing on a mutant (r2 A-m3 / B-m8). Merge order: Batman P1b
-# first, then the firmware PR that pins it.
-[ -f "$SRC/seam/points.go" ] && [ -f "$SRC/seam/seam_provtest.go" ] || {
-	echo "BATMAN_SRC $SRC predates the #254 P1b seams (no seam/points.go / seam/seam_provtest.go): pin a Batman that has them"; exit 1; }
+# the pinned Batman must carry the seams this test builds: seam/seam_provtest.go (the marker) and the chip's se-fail
+# seam (cmd/batman-provhelper/sefail_s11_provtest.go, #255); the killpoints (seam/points.go) went with Batman #559.
+# Say so plainly instead of failing on a mutant (r2 A-m3 / B-m8).
+[ -f "$SRC/seam/seam_provtest.go" ] && [ -f "$SRC/cmd/batman-provhelper/sefail_s11_provtest.go" ] || {
+	echo "BATMAN_SRC $SRC has no seam/seam_provtest.go or no cmd/batman-provhelper/sefail_s11_provtest.go: pin a Batman that has both"; exit 1; }
+[ ! -f "$SRC/seam/points.go" ] || { echo "BATMAN_SRC $SRC still has the killpoints (seam/points.go): this test is for a pin after Batman #559"; exit 1; }
 GO=${GO:-$FW/staging_dir/hostpkg/lib/go-$(sed -n 's/^GO_DEFAULT_VERSION:=//p' $FW/feeds/openmanet/lang/golang/golang-values.mk | head -1)/bin/go}
 [ -x "$GO" ] || { echo "no Go at $GO"; exit 1; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -23,7 +26,7 @@ b(){ (cd "$1" && "$GO" build -trimpath -buildvcs=false ${2:+-tags $2} -ldflags='
 sc(){ strings "$1" | grep -c -- "$2"; }
 # need <helper> <pattern> <op> <n> — every helper is checked to be what its case assumes before any case runs
 need(){ [ "$(sc "$1" "$2")" "$3" "$4" ] || { echo "precondition: $(basename "$1") has $(sc "$1" "$2") x [$2], want $3 $4"; exit 1; }; }
-b "$SRC" "" $T/h-rel; b "$SRC" prov_test $T/h-pt
+b "$SRC" "" $T/h-rel; b "$SRC" prov_test $T/h-pt; b "$SRC" prov_se,prov_test $T/h-pse
 # #254 P2: batman-provd release / prov_test builds (only when BATMAN_SRC has provd)
 HAVE_PROVD=0
 if [ -d "$SRC/cmd/batman-provd" ]; then
@@ -32,15 +35,18 @@ if [ -d "$SRC/cmd/batman-provd" ]; then
 		&& "$GO" build -trimpath -buildvcs=false -tags prov_test -ldflags='-s -w' -o $T/p-pt ./cmd/batman-provd) || { echo "provd build failed"; exit 1; }
 	need $T/p-rel SOCK_ONLY -eq 0; need $T/p-pt SOCK_ONLY -ge 1
 fi
-need $T/h-rel killpoint -eq 0; need $T/h-rel BATMAN_PROV_TEST_BUILD_7f3a -eq 0; need $T/h-pt 'killpoint .*: armed' -ge 1; need $T/h-pt BATMAN_PROV_TEST_BUILD_7f3a -ge 1
-# h-mut: the seam implementation moved into a _test.go file (not linked) behind a stub with the marker
-cp -r "$SRC" $T/msrc; mv $T/msrc/seam/seam_provtest.go $T/msrc/seam/zz_impl_test.go; rm -f $T/msrc/seam/hook_provtest.go $T/msrc/seam/*_test.go $T/msrc/node/seam_points_test.go
-sed -i 's#^//go:build !prov_test#//go:build never#' $T/msrc/seam/seam_release.go
-printf '//go:build prov_test\n\npackage seam\n\nconst Marker = "BATMAN_PROV_TEST_BUILD_7f3a"\nconst Enabled = true\n\nfunc Arm(func(string, ...any))        {}\nfunc At(Point, func(string, ...any)) {}\n' > $T/msrc/seam/stub.go
-b $T/msrc prov_test $T/h-mut; need $T/h-mut BATMAN_PROV_TEST_BUILD_7f3a -ge 1; need $T/h-mut 'killpoint .*: armed' -eq 0
-# h-nomark: a prov_test build whose marker is gone (armed literal still there)
+need $T/h-rel killpoint -eq 0; need $T/h-rel BATMAN_PROV_TEST_BUILD_7f3a -eq 0; need $T/h-rel 'se-fail seam' -eq 0
+need $T/h-pt BATMAN_PROV_TEST_BUILD_7f3a -ge 1; need $T/h-pt killpoint -eq 0; need $T/h-pt 'se-fail seam' -eq 0
+need $T/h-pse BATMAN_PROV_TEST_BUILD_7f3a -ge 1; need $T/h-pse 'se-fail seam: the next' -ge 1
+# h-semut: the chip's se-fail seam moved into a _test.go file (not linked); the release stub serves the prov_test
+# build too, so it still builds, carries the marker, and has no se-fail literal
+cp -r "$SRC" $T/msrc; H=$T/msrc/cmd/batman-provhelper
+mv $H/sefail_s11_provtest.go $H/zz_sefail_impl_test.go; rm -f $H/sefail_provtest_test.go
+sed -i 's#^//go:build prov_se \&\& !prov_test#//go:build prov_se#' $H/sefail_s11_release.go
+b $T/msrc prov_se,prov_test $T/h-semut; need $T/h-semut BATMAN_PROV_TEST_BUILD_7f3a -ge 1; need $T/h-semut 'se-fail seam: the next' -eq 0
+# h-nomark: a prov_test build whose marker is gone
 cp -r "$SRC" $T/nsrc; sed -i 's#^const Marker = "BATMAN_PROV_TEST_BUILD_7f3a"#const Marker = "NOT_THE_MARKER"#' $T/nsrc/seam/seam_provtest.go
-b $T/nsrc prov_test $T/h-nomark; need $T/h-nomark BATMAN_PROV_TEST_BUILD_7f3a -eq 0; need $T/h-nomark 'killpoint .*: armed' -ge 1
+b $T/nsrc prov_test $T/h-nomark; need $T/h-nomark BATMAN_PROV_TEST_BUILD_7f3a -eq 0
 # h-mark / h-kp / h-names: release builds that carry one forbidden string each (a runtime-guarded println keeps it)
 probe(){ printf '\nvar probe%s int\n\nfunc init() {\n\tif probe%s > 0 {\n\t\tprintln("%s")\n\t}\n}\n' "$1" "$1" "$2"; }
 cp -r "$SRC" $T/ksrc; probe M BATMAN_PROV_TEST_BUILD_7f3a >> $T/ksrc/seam/seam_release.go; b $T/ksrc "" $T/h-mark
@@ -49,6 +55,8 @@ cp -r "$SRC" $T/psrc; probe K "killpoint probe" >> $T/psrc/seam/seam_release.go;
 need $T/h-kp killpoint -ge 1; need $T/h-kp BATMAN_PROV_TEST_BUILD_7f3a -eq 0
 cp -r "$SRC" $T/qsrc; probe N claim-before-shadow >> $T/qsrc/seam/seam_release.go; b $T/qsrc "" $T/h-names
 need $T/h-names claim-before-shadow -ge 1; need $T/h-names killpoint -eq 0; need $T/h-names BATMAN_PROV_TEST_BUILD_7f3a -eq 0
+cp -r "$SRC" $T/ssrc; probe S "se-fail seam probe" >> $T/ssrc/seam/seam_release.go; b $T/ssrc "" $T/h-sef
+need $T/h-sef 'se-fail seam' -ge 1; need $T/h-sef killpoint -eq 0; need $T/h-sef BATMAN_PROV_TEST_BUILD_7f3a -eq 0
 mkdir -p $T/wbox
 printf 'test prov_test helper\nhelper-notrial prov_test helper\n96-noprov release same\nchan release same\ntypo prov-test helper\nkindtypo prov_test hlper\nsamept prov_test same\nbadwit release same\ninitx release same\nhelper-exit1 release helper\nnopatch release same\nnowit release same\nmisc-l38 release same\n' > $T/wbox/helpers.list
 printf '# wbox 96-noprov: 96 does not copy prov\n# wbox-witness: WBOX-96-noprov-0a1b2c3d\n+++ b/feed/batman-provision/files/etc/uci-defaults/96\n' > $T/wbox/96-noprov.patch
@@ -98,6 +106,7 @@ else echo "skip provd cases: BATMAN_SRC has no cmd/batman-provd (pre-P2 pin)"; f
 want FAIL:"-tags prov_test"       "normal build with prov_test helper"   $(mk r2 $T/h-pt $V)
 want FAIL:"prov_test marker"      "normal build, marker only"            $(mk r2m $T/h-mark $V)
 want FAIL:"killpoint strings"     "normal build, killpoint string only"  $(mk r2k $T/h-kp $V)
+want FAIL:"carries the se-fail seam" "normal build, se-fail seam string only" $(mk r2s $T/h-sef $V)
 want FAIL:"carries BATMAN_WBOX"   "normal build with BATMAN_WBOX line"   $(mk r3 $T/h-rel $V x)
 want FAIL:"witness strings"       "normal build with a witness string"   $(mk r4 $T/h-rel $V "" WBOX-x-00000000)
 printf '#!/bin/sh\nexit 1\n' > $T/h-sh; chmod 755 $T/h-sh
@@ -106,7 +115,8 @@ d=$(mk r6 $T/h-rel $V); echo WBOX-x-00000000 > $d/etc/unreadable; chmod 000 $d/e
 if [ "$(id -u)" = 0 ]; then echo "skip unreadable-file case as root (root reads mode 000)"; else
 want FAIL:"cannot scan"           "normal build, unreadable file"        $d; fi
 want PASS                         "wbox test"                            $(mk w1 $T/h-pt $V.dirty.wbox-test test) test
-want FAIL:"seam not compiled in"  "wbox test, seam not compiled in (mutant)" $(mk w2 $T/h-mut $V.dirty.wbox-test test) test
+want PASS                         "wbox test, chip prov_test helper"     $(mk w2a $T/h-pse $V.dirty.wbox-test test) test
+want FAIL:"seam not compiled in"  "wbox test, chip seam not compiled in (mutant)" $(mk w2 $T/h-semut $V.dirty.wbox-test test) test
 want FAIL:"helper tags=[]"        "wbox test, release helper"            $(mk w3 $T/h-rel $V.dirty.wbox-test test) test
 want FAIL:"does not end in"       "wbox test, version not .dirty.wbox-test" $(mk w4 $T/h-pt $V.dirty test) test
 want FAIL:"want [] only"          "wbox test + a leftover mutant's witness" $(mk w4b $T/h-pt $V.dirty.wbox-test test WBOX-chan-11223344) test

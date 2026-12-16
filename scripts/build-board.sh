@@ -5,6 +5,9 @@
 #
 #   scripts/build-board.sh <board> [--update-lock] [-j N]      as the tree owner: build + OTA payload
 #   scripts/build-board.sh <board> --wbox NAME [-j N]          a #254 test variant (Batman tests/wbox/NAME.patch)
+#   scripts/build-board.sh <board> --se [...]                  #255: a CHIP image — the helper is built with the chip
+#                  backend (Batman feed, BATMAN_PROV_SE=1 -> -tags prov_se): the node identity is in the board's
+#                  ATECC608B. For boards that carry the chip only; every other image links no chip code (gate below)
 #   scripts/build-board.sh <board> --bench [...]               #254 P3: a BENCH build — trusts the public test root
 #                  T (Batman tests/keys/T.pub), so anyone can sign an update it installs: bench nodes (02 / 04) only,
 #                  never released; ".bench" in the version (stamp-batman-build.sh, §3.7.2)
@@ -36,11 +39,11 @@
 #                Every board patch's Batman-Witness must hold in it (scripts/patch-witness.sh, #275).
 #   8 payload    scripts/local-ab-tar.sh -> the sysupgrade A/B payload (+ boot files kept for the card)
 #   9 card       (--card-only, root) feeds/batman/scripts/build-ab-image.sh + tests/ab-card-invariants.sh
-#  10 out        $OUT_ROOT/<version>/<board>/ with SHA256SUMS
+#  10 out        $OUT_ROOT/<version>[-se]/<board>/ with SHA256SUMS (-se: a chip image, --se)
 set -euo pipefail
 
 BOARD=${1:-}; shift || true
-UPDATE_LOCK=0; CARD_ONLY=0; JOBS=$(nproc); WBOX=""; BENCH=""
+UPDATE_LOCK=0; CARD_ONLY=0; JOBS=$(nproc); WBOX=""; BENCH=""; SE=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 		--update-lock) UPDATE_LOCK=1 ;;
@@ -48,6 +51,7 @@ while [ $# -gt 0 ]; do
 		-j) shift; JOBS=${1:?-j needs a number} ;;
 		--wbox) shift; WBOX=${1:?--wbox needs a variant name} ;;
 		--bench) BENCH=1 ;;
+		--se) SE=1 ;;
 		*) echo "unknown argument: $1" >&2; exit 2 ;;
 	esac; shift
 done
@@ -57,7 +61,7 @@ fi
 case "$BOARD" in
 	ekh-bcm2711) SUB=bcm2711; SOC=bcm2711 ;;
 	ekh-bcm2710) SUB=bcm2710; SOC=bcm2710 ;;
-	*) echo "usage: build-board.sh <ekh-bcm2711|ekh-bcm2710> [--update-lock | --card-only | --wbox NAME] [--bench] [-j N]" >&2; exit 2 ;;
+	*) echo "usage: build-board.sh <ekh-bcm2711|ekh-bcm2710> [--update-lock | --card-only | --wbox NAME] [--bench] [--se] [-j N]" >&2; exit 2 ;;
 esac
 TOP=$(pwd)
 [ -f scripts/openmanet_setup.sh ] && [ -f batman-release.env ] || { echo "run from the firmware tree root" >&2; exit 2; }
@@ -72,6 +76,8 @@ mkdir -p logs
 . scripts/lib-wbox.sh
 bb_lock logs/.build-board.lock
 wbox_env_reset
+# #255: the chip backend comes from --se only, never from the calling shell (as BATMAN_PROV_TEST, above)
+[ -z "$SE" ] || export BATMAN_PROV_SE=1
 say(){ printf '\n=== [%s] %s\n' "$BOARD" "$*"; }
 norm(){ grep -E '^CONFIG_|^# CONFIG_.* is not set' "$1" | sort; }
 US=staging_dir/host/bin/unsquashfs4; command -v unsquashfs >/dev/null && US=unsquashfs
@@ -177,7 +183,7 @@ if [ "$CARD_ONLY" = 0 ]; then
 	fi
 	# #254: the prov_test tag / a mutant reaches the Go package only through env + patched files, which OpenWrt's
 	# rebuild hash does not see (env) or sees only by mtime: clean both packages whenever the variant changes.
-	WBSTAMP=logs/wbox-$BOARD.stamp; WBNOW="${WBOX:-none}|${BATMAN_PROV_TEST:-0}"
+	WBSTAMP=logs/wbox-$BOARD.stamp; WBNOW="${WBOX:-none}|${BATMAN_PROV_TEST:-0}|se${BATMAN_PROV_SE:-0}"
 	wbclean(){ local p; for p in batman-prov batman-provision; do make "package/$p/clean" > "logs/wbclean-$BOARD-$p.log" 2>&1 || { tail -20 "logs/wbclean-$BOARD-$p.log" >&2; return 1; }; done; }
 	wbox_stamp_begin "$WBSTAMP" "$WBNOW" wbclean
 	if ! make -j"$JOBS" > "logs/build-$BOARD.log" 2>&1; then
@@ -201,7 +207,10 @@ fi
 
 [ -f "$STAMP" ] || { echo "no $STAMP — build this board first (without --card-only)" >&2; exit 1; }
 VER=$(sed -n 's/^BATMAN_VERSION=//p' "$STAMP")
-OUTD=$OUT_ROOT/$VER/$BOARD
+# #255 review: a chip image (--se) and a file image of one commit share the version string; their artifacts get
+# different names (-se) so one cannot overwrite or be mistaken for the other
+VERK=$VER${SE:+-se}
+OUTD=$OUT_ROOT/$VERK/$BOARD
 
 say "7 rootfs (the one file both the card and the OTA payload carry)"
 ROOTSQ=$(sh scripts/pick-rootfs.sh "$BOARD")
@@ -221,6 +230,18 @@ sh scripts/patch-witness.sh check "$BOARD" "$WR/r" "$(ls "$BT"/*.manifest | head
 bash scripts/check-pvs-shim.sh "$WR/r" || { rm -rf "$WR"; exit 1; }
 # #254: the helper's test seams are absent from a normal build and really present in a -wbox variant
 bash scripts/check-prov-test-gate.sh "$WR/r" ${WBOX:+"$WBOX"} || { rm -rf "$WR"; exit 1; }
+# #255: the chip driver is in the helper of a chip image (--se) and in no other image. The flag must be given again
+# with --card-only, so a card is never made from a rootfs of the other kind by accident.
+SEN=$(grep -c 'batman-prov/se608' "$WR/r/usr/bin/batman-provhelper" || true)
+if [ -n "$SE" ]; then
+	[ "${SEN:-0}" -gt 0 ] || { echo "--se: the helper in this rootfs carries no chip backend (stale build? build without --card-only first)" >&2; rm -rf "$WR"; exit 1; }
+else
+	[ "${SEN:-0}" = 0 ] || { echo "the helper in this rootfs carries the chip backend but --se was not given (a chip image is built and carded with --se)" >&2; rm -rf "$WR"; exit 1; }
+fi
+# #255 review: the stamp names the chip backend exactly when the helper carries it
+if [ "${SEN:-0}" -gt 0 ]; then grep -qx 'BATMAN_PROV_BACKEND=se' "$WR/r/etc/batman-build"; else ! grep -q '^BATMAN_PROV_BACKEND=' "$WR/r/etc/batman-build"; fi \
+	|| { echo "/etc/batman-build disagrees with the helper about the chip backend (SEN=${SEN:-0}):" >&2; grep '^BATMAN_PROV_BACKEND' "$WR/r/etc/batman-build" >&2; rm -rf "$WR"; exit 1; }
+echo "chip backend in the helper: $([ -n "$SE" ] && echo yes || echo no) (--se)"
 # #254 P3 §3.7.2: the release root key is the one this build kind may carry (rel = R, bench = T, else none)
 bash scripts/check-release-key-gate.sh "$WR/r" || { rm -rf "$WR"; exit 1; }
 rm -rf "$WR"
@@ -229,17 +250,17 @@ if [ "$CARD_ONLY" = 0 ]; then
 	say "8 A/B payload"
 	BOOTDIR_OUT=$BOOTDIR sh scripts/local-ab-tar.sh "$TOP" "$BOARD"
 	mkdir -p "$OUTD"
-	cp "$BT/ab-payload-$BOARD.tar.gz" "$OUTD/batman-$VER-$BOARD-ab-payload.tar.gz"
-	cp "$MAN" "$OUTD/batman-$VER-$BOARD.manifest"
+	cp "$BT/ab-payload-$BOARD.tar.gz" "$OUTD/batman-$VERK-$BOARD-ab-payload.tar.gz"
+	cp "$MAN" "$OUTD/batman-$VERK-$BOARD.manifest"
 	cp "$STAMP" "$OUTD/batman-build.txt"
-	tar xzf "$OUTD/batman-$VER-$BOARD-ab-payload.tar.gz" -O root.squashfs | cmp -s - "$ROOTSQ" \
+	tar xzf "$OUTD/batman-$VERK-$BOARD-ab-payload.tar.gz" -O root.squashfs | cmp -s - "$ROOTSQ" \
 		|| { echo "the payload's root.squashfs is not $ROOTSQ" >&2; exit 1; }
 	echo "payload root.squashfs == $ROOTSQ"
 else
 	say "9 card image + invariants"
 	[ "$(id -u)" = 0 ] || { echo "--card-only needs root (losetup/mount/mkfs)" >&2; exit 1; }
 	[ -d "$OUTD" ] && [ -d "$BOOTDIR" ] || { echo "no $OUTD or $BOOTDIR — run the build (without --card-only) first" >&2; exit 1; }
-	CARDIMG="$OUTD/batman-$VER-$BOARD-ab.img"
+	CARDIMG="$OUTD/batman-$VERK-$BOARD-ab.img"
 	# root-owned copy of the boot files: build-ab-image.sh (Batman <= 61996cc) copies them onto the FAT
 	# boot slots with `cp -a`, which fails ("preserve ownership") for files the tree owner extracted.
 	BD=$(mktemp -d); trap 'rm -rf "$BD"' EXIT; cp -r "$BOOTDIR"/. "$BD"/
