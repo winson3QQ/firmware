@@ -34,6 +34,11 @@ on:
         required: false
         type: boolean
         default: false
+      release:
+        description: 'Batman #405 §2.7: the rel build of release-build.yml (stamp --rel; no cache restored). Only release-build.yml sets it.'
+        required: false
+        type: boolean
+        default: false
     secrets:
       USIGN_PRIVATE_KEY:
         description: 'usign private key used to sign package indexes. Optional; an ephemeral key is generated when absent.'
@@ -50,7 +55,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803   # v6 (Batman #405 §2.7 row 11: every action pinned)
         with:
           fetch-depth: 0
 
@@ -74,9 +79,10 @@ jobs:
 
       # not with checks_only: that run downloads nothing, and saving its empty dl/ under this key would
       # leave the next full build with a cache hit and no downloads
+      # Batman #405 §2.7: a rel build restores no cache (a cache is in neither the commit nor the attestation)
       - name: Setup cache
-        if: ${{ !inputs.checks_only }}
-        uses: actions/cache@v5
+        if: ${{ !inputs.checks_only && !inputs.release }}
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25   # v5
         with:
           path: |
             dl
@@ -128,6 +134,7 @@ jobs:
         run: |
           sudo apt-get install -y -qq dosfstools mtools
           bash scripts/test-check-boot-img-405.sh
+          bash scripts/test-boot-img-405.sh
 
       # #275: every patches/<board>/*.patch must actually be applied in feeds/ (same gate as
       # build-board.sh) — a board patch that silently did not apply shipped rc2 without the #263 fix.
@@ -157,8 +164,15 @@ jobs:
       - name: Stamp /etc/batman-build (#209)
         if: inputs.board == 'ekh-bcm2711' || inputs.board == 'ekh-bcm2710'
         run: |
-          sh scripts/stamp-batman-build.sh "${{ inputs.board }}"
+          if [ "${{ inputs.release }}" = true ]; then sh scripts/stamp-batman-build.sh "${{ inputs.board }}" --rel
+          else sh scripts/stamp-batman-build.sh "${{ inputs.board }}"; fi
           cat files/etc/batman-build
+
+      # Batman #405 §2.7 row 11: the release path's writing, with the lint release-sign.sh runs on the commit (from the
+      # pinned feed): pinned actions, no unguarded cache, no continue-on-error, nothing fetched by URL
+      - name: Release-path workflow lint (Batman #405)
+        if: inputs.board == 'ekh-bcm2711'
+        run: python3 feeds/batman/scripts/lib/release_sign.py --lint-workflows .
 
       # Batman #108: with checks_only the job ends here. Every step below needs the compiled tree and
       # carries `!inputs.checks_only`; a new step below this line needs it too.
@@ -319,24 +333,35 @@ jobs:
           LOOP=$(sudo losetup -Pf --show "$IMG")
           sudo mkdir -p /mnt/abboot
           sudo mount -o ro "${LOOP}p1" /mnt/abboot
-          # 3) fetch the payload packer from the batman feed's source repo at the exact pinned commit
-          PIN=$(sed -n 's|.*Batman\.git\^\([0-9a-f]\{7,40\}\).*|\1|p' feeds.conf.default | head -1)
-          curl -fsSL "https://raw.githubusercontent.com/winson3QQ/Batman/${PIN}/scripts/build-ab-payload.sh" -o build-ab-payload.sh
-          chmod +x build-ab-payload.sh
-          # the packer checks Pi 3 firmware against this allow-list (#209 D4); it is not next to a
-          # standalone download, so fetch it from the same pinned commit and pass it explicitly
-          curl -fsSL "https://raw.githubusercontent.com/winson3QQ/Batman/${PIN}/feed/batman-provision/files/usr/share/batman/firmware-allowlist-bcm2710.sha256" -o fw-allowlist.sha256
-          export FW_ALLOWLIST="$PWD/fw-allowlist.sha256"
-          # 4) assemble into the upload dir — "Upload build artifacts" (path: artifacts/<board>/*) ships it
+          # 3) the payload packer and the Pi 3 firmware allow-list (#209 D4) from the batman feed this build
+          #    checked out at its pinned commit (Batman #405 §2.7 row 11: nothing on the build path is fetched
+          #    by URL; before, both were curl'd from raw.githubusercontent.com)
+          FEED=feeds/batman
+          [ -f "$FEED/scripts/build-ab-payload.sh" ] || { echo "no $FEED/scripts/build-ab-payload.sh (feeds not updated?)"; exit 1; }
+          export FW_ALLOWLIST="$PWD/$FEED/feed/batman-provision/files/usr/share/batman/firmware-allowlist-bcm2710.sha256"
           mkdir -p "artifacts/${{ inputs.board }}"
-          ./build-ab-payload.sh root.squashfs /mnt/abboot "${{ inputs.board }}" "artifacts/${{ inputs.board }}/ab-payload-${{ inputs.board }}.tar.gz"
+          BOOTDIR=/mnt/abboot
+          if [ "${{ inputs.board }}" = ekh-bcm2711 ]; then
+            # 4) Batman #405 §2.5: the ONE boot.img producer (scripts/boot-img-405.sh: key/list agreement, built
+            #    twice and compared, the format gate with this build's kernel config)
+            LAYOUT="$FEED/feed/batman-provision/files/usr/share/batman/ab-layout"
+            KCONF=$(ls -d build_dir/target-*/linux-${{ inputs.target }}_${{ inputs.subtarget }}/linux-*/.config | head -1)
+            rm -rf bootsrc; mkdir bootsrc; cp -a /mnt/abboot/. bootsrc/
+            SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) bash scripts/boot-img-405.sh bootsrc bi1 "$LAYOUT" "$KCONF" "$FEED"
+            BOOTDIR=bi1
+            # the five files a release attests (Batman #405 §2.7, trace §19k): the payload + these four
+            cp bi1/boot.img bi1/boot.sig root.squashfs "artifacts/${{ inputs.board }}/"
+            cp "$KCONF" "artifacts/${{ inputs.board }}/kernel.config"
+          fi
+          # 5) assemble into the upload dir — "Upload build artifacts" (path: artifacts/<board>/*) ships it
+          bash "$FEED/scripts/build-ab-payload.sh" root.squashfs "$BOOTDIR" "${{ inputs.board }}" "artifacts/${{ inputs.board }}/ab-payload-${{ inputs.board }}.tar.gz"
           sudo umount /mnt/abboot || true
           sudo losetup -d "$LOOP" || true
           ls -lah "artifacts/${{ inputs.board }}"
 
       - name: Upload build artifacts
         if: ${{ !inputs.checks_only }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
         with:
           name: firmware-${{ inputs.board }}
           path: artifacts/${{ inputs.board }}/*
@@ -345,7 +370,7 @@ jobs:
 
       - name: Upload target packages
         if: ${{ !inputs.checks_only && (inputs.releasepackages) }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
         with:
           name: packages-targets-${{ inputs.target }}--${{ inputs.subtarget }}
           path: bin/targets/${{ inputs.target }}/${{ inputs.subtarget }}/packages/
@@ -354,7 +379,7 @@ jobs:
 
       - name: Upload arch packages
         if: ${{ !inputs.checks_only && (inputs.releasepackages && inputs.cpu_arch != '') }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
         with:
           name: packages-arch-${{ inputs.cpu_arch }}
           path: bin/packages/${{ inputs.cpu_arch }}/
@@ -363,7 +388,7 @@ jobs:
 
       - name: Upload build log on failure
         if: ${{ !inputs.checks_only && (failure()) }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
         with:
           name: build-log-${{ inputs.board }}
           path: build.log

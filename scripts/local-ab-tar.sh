@@ -89,6 +89,16 @@ done
 # from exactly these files (no second extraction, no SRC_IMG loop-mount of a possibly short image).
 if [ -n "${BOOTDIR_OUT:-}" ]; then rm -rf "$BOOTDIR_OUT"; mkdir -p "$BOOTDIR_OUT"; cp -a "$T/bootdir/." "$BOOTDIR_OUT/"; fi
 
+# Batman #405 §2.5: a Pi 4 payload carries boot.img + boot.sig, made by the one producer from these boot files (the
+# same script CI runs); the loose files stay in BOOTDIR_OUT next to them, so the card is built from the same image
+PBOOT=$T/bootdir
+if [ "$BOARD" = ekh-bcm2711 ]; then
+	LAYOUT="$TOP/feeds/batman/feed/batman-provision/files/usr/share/batman/ab-layout"
+	KCONF=$(ls -d "$TOP"/build_dir/target-*/linux-bcm27xx_bcm2711/linux-*/.config 2>/dev/null | head -1)
+	SOURCE_DATE_EPOCH=$(git -C "$TOP" log -1 --format=%ct) bash "$TOP/scripts/boot-img-405.sh" "$T/bootdir" "$T/bi" "$LAYOUT" "$KCONF" "$TOP/feeds/batman"
+	PBOOT=$T/bi
+	[ -z "${BOOTDIR_OUT:-}" ] || cp "$T/bi/boot.img" "$T/bi/boot.sig" "$BOOTDIR_OUT/"
+fi
 OUT="$BT/ab-payload-$BOARD.tar.gz"
-sh "$PAYLOAD_SH" "$T/root.squashfs" "$T/bootdir" "$BOARD" "$OUT"
+sh "$PAYLOAD_SH" "$T/root.squashfs" "$PBOOT" "$BOARD" "$OUT"
 echo "A/B tar ready: $OUT"

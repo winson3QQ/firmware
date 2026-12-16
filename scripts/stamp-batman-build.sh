@@ -26,17 +26,26 @@
 # files under the build inputs, a feeds.conf override, or a modified feeds/batman checkout. A dirty
 # build may be tested, never released (scripts/build-board.sh prints it; batman-version shows it).
 set -eu
-BOARD=${1:?usage: stamp-batman-build.sh <board> [--bench T]}
-BENCH=""
+BOARD=${1:?usage: stamp-batman-build.sh <board> [--bench T | --rel]}
+BENCH=""; RELFLAG=0
+[ -z "${4:-}" ] || { echo "usage: stamp-batman-build.sh <board> [--bench T | --rel]" >&2; exit 1; }
 case "${2:-}" in
 '') ;;
 --bench) [ "${3:-}" = T ] || { echo "stamp: --bench takes exactly T" >&2; exit 1; }; BENCH=T ;;
-*) echo "usage: stamp-batman-build.sh <board> [--bench T]" >&2; exit 1 ;;
+--rel) [ -z "${3:-}" ] || { echo "stamp: --rel takes no value" >&2; exit 1; }; RELFLAG=1 ;;
+*) echo "usage: stamp-batman-build.sh <board> [--bench T | --rel]" >&2; exit 1 ;;
 esac
 [ -f batman-release.env ] && [ -f .config ] && [ -d feeds/batman/.git ] || {
 	echo "stamp: run from the firmware tree root after openmanet_setup.sh (need batman-release.env, .config, feeds/batman)" >&2; exit 1; }
 get(){ sed -n "s/^$1=//p" batman-release.env | head -1; }
 REL=$(get BATMAN_RELEASE); CH=$(get BATMAN_CHANNEL); N=$(get BATMAN_BUILD_N)
+# Batman #405 §2.7: release-build.yml's rel build (--rel) takes its version and build number from the two keys in git
+# (BATMAN_REL_RELEASE / BATMAN_REL_BUILD_N, changed by PR), never from a workflow input: one commit, one version
+if [ "$RELFLAG" = 1 ]; then
+	REL=$(get BATMAN_REL_RELEASE); N=$(get BATMAN_REL_BUILD_N); CH=rel
+	printf '%s\n' "$REL" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' && printf '%s\n' "$N" | grep -Eqx '[1-9][0-9]*' \
+		|| { echo "stamp: --rel needs BATMAN_REL_RELEASE (x.y.z) and BATMAN_REL_BUILD_N (n >= 1) in batman-release.env" >&2; exit 1; }
+fi
 [ -n "$REL" ] && [ -n "$CH" ] && [ -n "$N" ] || { echo "stamp: batman-release.env lacks BATMAN_RELEASE/CHANNEL/BUILD_N" >&2; exit 1; }
 case "$CH" in wsl | ci | rel) ;; *) echo "stamp: BATMAN_CHANNEL '$CH' is not wsl / ci / rel" >&2; exit 1 ;; esac
 [ "$CH" = rel ] && [ -n "$BENCH" ] && { echo "stamp: a rel build never trusts the test root (--bench)" >&2; exit 1; }

@@ -1,0 +1,77 @@
+name: release-build (Batman #405)
+
+# Batman #405 design §2.7: the ONE entry that builds a `rel` image. Manual only, main only, no workflow input (the
+# version and N come from batman-release.env BATMAN_REL_RELEASE / BATMAN_REL_BUILD_N, so one commit = one version),
+# no cache, every action pinned to a commit, and a build-provenance attestation per file in THIS workflow's own job,
+# so the attestation's buildConfigURI and buildSignerURI both name this file. The owner downloads the five files and
+# runs Batman's scripts/release-sign.sh, which checks all of this again before signing (rows R1-R11, R17).
+# The tag-triggered build-release.yml / github-release.yml are gone: pushing a tag starts nothing that can write.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ref-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Only refs/heads/main
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "release-build runs only on refs/heads/main, not $GITHUB_REF"; exit 1; }
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || { echo "release-build is manual only, not $GITHUB_EVENT_NAME"; exit 1; }
+
+  build:
+    needs: ref-check
+    name: Build ekh-bcm2711 (rel)
+    uses: ./.github/workflows/build-firmware.yml
+    with:
+      board: ekh-bcm2711
+      target: bcm27xx
+      subtarget: bcm2711
+      description: "Raspberry Pi 4 (rel)"
+      release: true
+    secrets: inherit
+
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8.0.2
+        with:
+          name: firmware-ekh-bcm2711
+          path: out
+      - name: The five files a release attests (Batman trace §19k)
+        run: |
+          cd out
+          [ -f ab-payload-ekh-bcm2711.tar.gz ] || { echo "no payload"; exit 1; }
+          mv ab-payload-ekh-bcm2711.tar.gz payload.tar.gz
+          for f in payload.tar.gz boot.img boot.sig root.squashfs kernel.config; do
+            [ -s "$f" ] || { echo "missing $f"; exit 1; }
+          done
+          sha256sum payload.tar.gz boot.img boot.sig root.squashfs kernel.config | tee SHA256SUMS.release
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8   # v4.2.2
+        with:
+          subject-path: |
+            out/payload.tar.gz
+            out/boot.img
+            out/boot.sig
+            out/root.squashfs
+            out/kernel.config
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
+        with:
+          name: release-ekh-bcm2711
+          path: |
+            out/payload.tar.gz
+            out/boot.img
+            out/boot.sig
+            out/root.squashfs
+            out/kernel.config
+            out/SHA256SUMS.release
+          if-no-files-found: error
+          retention-days: 5
