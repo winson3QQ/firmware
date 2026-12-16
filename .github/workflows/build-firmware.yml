@@ -124,6 +124,7 @@ jobs:
         run: |
           sudo apt-get install -y -qq dosfstools mtools
           bash scripts/test-check-boot-img-405.sh
+          bash scripts/test-boot-img-405.sh
 
       # #275: every patches/<board>/*.patch must actually be applied in feeds/ (same gate as
       # build-board.sh) — a board patch that silently did not apply shipped rc2 without the #263 fix.
@@ -309,17 +310,28 @@ jobs:
           LOOP=$(sudo losetup -Pf --show "$IMG")
           sudo mkdir -p /mnt/abboot
           sudo mount -o ro "${LOOP}p1" /mnt/abboot
-          # 3) fetch the payload packer from the batman feed's source repo at the exact pinned commit
-          PIN=$(sed -n 's|.*Batman\.git\^\([0-9a-f]\{7,40\}\).*|\1|p' feeds.conf.default | head -1)
-          curl -fsSL "https://raw.githubusercontent.com/winson3QQ/Batman/${PIN}/scripts/build-ab-payload.sh" -o build-ab-payload.sh
-          chmod +x build-ab-payload.sh
-          # the packer checks Pi 3 firmware against this allow-list (#209 D4); it is not next to a
-          # standalone download, so fetch it from the same pinned commit and pass it explicitly
-          curl -fsSL "https://raw.githubusercontent.com/winson3QQ/Batman/${PIN}/feed/batman-provision/files/usr/share/batman/firmware-allowlist-bcm2710.sha256" -o fw-allowlist.sha256
-          export FW_ALLOWLIST="$PWD/fw-allowlist.sha256"
-          # 4) assemble into the upload dir — "Upload build artifacts" (path: artifacts/<board>/*) ships it
+          # 3) the payload packer and the Pi 3 firmware allow-list (#209 D4) from the batman feed this build
+          #    checked out at its pinned commit (Batman #405 §2.7 row 11: nothing on the build path is fetched
+          #    by URL; before, both were curl'd from raw.githubusercontent.com)
+          FEED=feeds/batman
+          [ -f "$FEED/scripts/build-ab-payload.sh" ] || { echo "no $FEED/scripts/build-ab-payload.sh (feeds not updated?)"; exit 1; }
+          export FW_ALLOWLIST="$PWD/$FEED/feed/batman-provision/files/usr/share/batman/firmware-allowlist-bcm2710.sha256"
           mkdir -p "artifacts/${{ inputs.board }}"
-          ./build-ab-payload.sh root.squashfs /mnt/abboot "${{ inputs.board }}" "artifacts/${{ inputs.board }}/ab-payload-${{ inputs.board }}.tar.gz"
+          BOOTDIR=/mnt/abboot
+          if [ "${{ inputs.board }}" = ekh-bcm2711 ]; then
+            # 4) Batman #405 §2.5: the ONE boot.img producer (scripts/boot-img-405.sh: key/list agreement, built
+            #    twice and compared, the format gate with this build's kernel config)
+            LAYOUT="$FEED/feed/batman-provision/files/usr/share/batman/ab-layout"
+            KCONF=$(ls -d build_dir/target-*/linux-${{ inputs.target }}_${{ inputs.subtarget }}/linux-*/.config | head -1)
+            rm -rf bootsrc; mkdir bootsrc; cp -a /mnt/abboot/. bootsrc/
+            SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) bash scripts/boot-img-405.sh bootsrc bi1 "$LAYOUT" "$KCONF" "$FEED"
+            BOOTDIR=bi1
+            # the five files a release attests (Batman #405 §2.7, trace §19k): the payload + these four
+            cp bi1/boot.img bi1/boot.sig root.squashfs "artifacts/${{ inputs.board }}/"
+            cp "$KCONF" "artifacts/${{ inputs.board }}/kernel.config"
+          fi
+          # 5) assemble into the upload dir — "Upload build artifacts" (path: artifacts/<board>/*) ships it
+          bash "$FEED/scripts/build-ab-payload.sh" root.squashfs "$BOOTDIR" "${{ inputs.board }}" "artifacts/${{ inputs.board }}/ab-payload-${{ inputs.board }}.tar.gz"
           sudo umount /mnt/abboot || true
           sudo losetup -d "$LOOP" || true
           ls -lah "artifacts/${{ inputs.board }}"
