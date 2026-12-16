@@ -13,8 +13,11 @@ WANT=$HERE/files/sbin/persistent_vars_storage.sh
 GOT=$R/sbin/persistent_vars_storage.sh
 # every key a reader in the image asks for (design 254-stage1-impl F21), not only the original's READALL list
 KEYS="device_password default_wifi_key dpp_priv_key mm_region mm_region_unlocked mm_sku mm_virtual_wire mm_mode dropbear_authorized_keys dropbear_ed25519_host_key dropbear_rsa_host_key"
-# the only files allowed to mention bootloader_config: the shim (comment) and 95's BOOT_ORDER log line
-ALLOW="./etc/uci-defaults/95-batman-storage ./sbin/persistent_vars_storage.sh"
+# the only files allowed to mention bootloader_config: the shim (comment), 95's BOOT_ORDER log line, and (Batman #405
+# §2.6, owner 2026-12-13) batman-slot's bootloader check: it reads the settings only into the root-only run dir, keeps
+# nothing but their sha256 (compared with /rom/usr/share/batman/eeprom-verified; 8 hex of it in the EEPROM-UNVERIFIED
+# event), refuses (rc 18) rather than read them anywhere else, and prints no value — Batman tests/405 slot-write E8
+ALLOW="./etc/uci-defaults/95-batman-storage ./sbin/persistent_vars_storage.sh ./usr/sbin/batman-slot"
 fail(){ echo "check-pvs-shim: FAIL: $*" >&2; exit 1; }
 [ -d "$R/etc" ] || fail "rootfs '$R' not extracted (no etc/)"
 [ -f "$WANT" ] || fail "tree has no $WANT"
