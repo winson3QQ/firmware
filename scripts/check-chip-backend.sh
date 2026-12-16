@@ -23,7 +23,8 @@ H=$R/usr/bin/batman-provhelper B=$R/etc/batman-build
 [ -r "$H" ] && [ -r "$B" ] || fail "cannot read the helper or /etc/batman-build in $R"
 SEN=$(grep -c 'batman-prov/se608' "$H"); rc=$?
 [ $rc -le 1 ] || fail "cannot scan the helper (grep rc $rc)"
-STAMP=$(grep '^BATMAN_PROV_BACKEND=' "$B")
+STAMP=$(grep '^BATMAN_PROV_BACKEND=' "$B"); rc=$?
+[ $rc -le 1 ] || fail "cannot scan /etc/batman-build (grep rc $rc)"
 if [ -n "$SE" ]; then
 	[ "$SEN" -gt 0 ] || fail "--se: the helper in this rootfs carries no chip backend (stale build? build without --card-only first)"
 else

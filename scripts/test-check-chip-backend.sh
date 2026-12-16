@@ -32,6 +32,9 @@ d=$(mk f5 file ""); rm $d/usr/bin/batman-provhelper; ln -s /bin/sh $d/usr/bin/ba
 want FAIL:"no regular /usr/bin/batman-provhelper" "helper is a symlink to a host file" $d
 d=$(mk f6 file ""); rm $d/etc/batman-build
 want FAIL:"no regular /etc/batman-build"   "no stamp file"                            $d
+# stricter than the inline check it replaced (review): two stamp lines, one of them =se, used to pass
+d=$(mk c5 chip BATMAN_PROV_BACKEND=se); echo BATMAN_PROV_BACKEND=file >> $d/etc/batman-build
+want FAIL:"disagrees with the helper"      "chip helper, --se, two stamp lines"       $d --se
 want FAIL:"unknown option"                 "an unknown option"                        $(mk f7 file "") --chip
 want FAIL:"usage"                          "no rootfs"
 if [ "$(id -u)" != 0 ]; then d=$(mk f8 file ""); chmod 000 $d/usr/bin/batman-provhelper
