@@ -113,6 +113,9 @@ mkdir -p files/etc
 	echo "BATMAN_NOTE=$(get BATMAN_NOTE)"
 	[ -z "$WBOX" ] || echo "BATMAN_WBOX=$WBOX"
 	[ -z "$BENCH" ] || echo "BATMAN_BENCH_TRUST=$BENCH"
+	# #255: a chip image (build-board.sh --se exports BATMAN_PROV_SE=1) says so; no key = the file backend. The
+	# validation preflight reads it (Batman scripts/dv-preflight.sh) and refuses a node whose image is the other kind.
+	[ "${BATMAN_PROV_SE:-0}" != 1 ] || echo "BATMAN_PROV_BACKEND=se"
 } > files/etc/batman-build
 printf '%s
 ' "$WIT" | grep . > files/etc/batman-patch-witness || : > files/etc/batman-patch-witness
