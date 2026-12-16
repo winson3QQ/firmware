@@ -43,5 +43,8 @@ files/usr/share/batman/release-root.pub
 files/usr/share/batman/release-min-serial
 files/usr/share/batman/lab-authorized-keys
 
-# this build host's release / lab keys (stamp-batman-build.sh reads them; #254 R, #255 lab keys) — never commit
-/keys/
+# this build host's keys (stamp-batman-build.sh reads them; #254 R, #255 lab keys) — never commit, EXCEPT the two
+# public files of the release root (Batman #405 §2.7: a rel build in CI needs them; each enters by its own PR)
+/keys/*
+!/keys/release-root.pub
+!/keys/release-min-serial
