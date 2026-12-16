@@ -284,6 +284,9 @@ jobs:
           bash scripts/test-wireless-writers-255.sh witness-root
           bash scripts/test-wireless-handlers-255.sh witness-root
           BATMAN_SRC=feeds/batman/feed/batman-prov/src bash scripts/test-prov-test-gate.sh
+          # Batman #255: a CI build is a file image — no chip backend in the helper, no chip stamp — and the gate's self-test
+          bash scripts/check-chip-backend.sh witness-root
+          bash scripts/test-check-chip-backend.sh
           bash scripts/test-rc-button.sh witness-root   # #254 prov-unit-button: the SHIPPED reset buttons never wipe
           # the -wbox steps build-board.sh runs (scripts/lib-wbox.sh), on a fake feed — no build
           bash scripts/test-build-board-wbox.sh

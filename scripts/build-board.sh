@@ -231,16 +231,9 @@ bash scripts/check-pvs-shim.sh "$WR/r" || { rm -rf "$WR"; exit 1; }
 bash scripts/check-prov-test-gate.sh "$WR/r" ${WBOX:+"$WBOX"} || { rm -rf "$WR"; exit 1; }
 # #255: the chip driver is in the helper of a chip image (--se) and in no other image. The flag must be given again
 # with --card-only, so a card is never made from a rootfs of the other kind by accident.
-SEN=$(grep -c 'batman-prov/se608' "$WR/r/usr/bin/batman-provhelper" || true)
-if [ -n "$SE" ]; then
-	[ "${SEN:-0}" -gt 0 ] || { echo "--se: the helper in this rootfs carries no chip backend (stale build? build without --card-only first)" >&2; rm -rf "$WR"; exit 1; }
-else
-	[ "${SEN:-0}" = 0 ] || { echo "the helper in this rootfs carries the chip backend but --se was not given (a chip image is built and carded with --se)" >&2; rm -rf "$WR"; exit 1; }
-fi
-# #255 review: the stamp names the chip backend exactly when the helper carries it
-if [ "${SEN:-0}" -gt 0 ]; then grep -qx 'BATMAN_PROV_BACKEND=se' "$WR/r/etc/batman-build"; else ! grep -q '^BATMAN_PROV_BACKEND=' "$WR/r/etc/batman-build"; fi \
-	|| { echo "/etc/batman-build disagrees with the helper about the chip backend (SEN=${SEN:-0}):" >&2; grep '^BATMAN_PROV_BACKEND' "$WR/r/etc/batman-build" >&2; rm -rf "$WR"; exit 1; }
-echo "chip backend in the helper: $([ -n "$SE" ] && echo yes || echo no) (--se)"
+# The stamp names the chip backend exactly when the helper carries it. One script, with its own self-test
+# (scripts/test-check-chip-backend.sh; review of firmware #51: the inline check had none).
+bash scripts/check-chip-backend.sh "$WR/r" ${SE:+--se} || { rm -rf "$WR"; exit 1; }
 # #254 P3 §3.7.2: the release root key is the one this build kind may carry (rel = R, bench = T, else none)
 bash scripts/check-release-key-gate.sh "$WR/r" || { rm -rf "$WR"; exit 1; }
 rm -rf "$WR"

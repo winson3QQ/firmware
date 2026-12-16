@@ -5,6 +5,7 @@
 # (prov_se,prov_test), and mutants:
 #   h-semut chip prov_test build whose se-fail seam stayed in a _test.go file (marker, no se-fail literal)
 #   h-sef   release build that carries the se-fail seam string only
+#   h-dir   release build that carries the seam directory path only (#255)
 #   h-mark  release build that carries the marker string only
 #   h-kp    release build that carries a "killpoint" string only
 #   h-names release build that carries a point name only; h-nomark prov_test build without the marker
@@ -56,6 +57,9 @@ need $T/h-kp killpoint -ge 1; need $T/h-kp BATMAN_PROV_TEST_BUILD_7f3a -eq 0
 cp -r "$SRC" $T/qsrc; probe N claim-before-shadow >> $T/qsrc/seam/seam_release.go; b $T/qsrc "" $T/h-names
 need $T/h-names claim-before-shadow -ge 1; need $T/h-names killpoint -eq 0; need $T/h-names BATMAN_PROV_TEST_BUILD_7f3a -eq 0
 cp -r "$SRC" $T/ssrc; probe S "se-fail seam probe" >> $T/ssrc/seam/seam_release.go; b $T/ssrc "" $T/h-sef
+cp -r "$SRC" $T/dsrc; probe D "/tmp/run/batman-prov-test" >> $T/dsrc/seam/seam_release.go; b $T/dsrc "" $T/h-dir
+need $T/h-dir batman-prov-test -ge 1; need $T/h-dir 'se-fail seam' -eq 0; need $T/h-dir BATMAN_PROV_TEST_BUILD_7f3a -eq 0
+need $T/h-rel batman-prov-test -eq 0
 need $T/h-sef 'se-fail seam' -ge 1; need $T/h-sef killpoint -eq 0; need $T/h-sef BATMAN_PROV_TEST_BUILD_7f3a -eq 0
 mkdir -p $T/wbox
 printf 'test prov_test helper\nhelper-notrial prov_test helper\n96-noprov release same\nchan release same\ntypo prov-test helper\nkindtypo prov_test hlper\nsamept prov_test same\nbadwit release same\ninitx release same\nhelper-exit1 release helper\nnopatch release same\nnowit release same\nmisc-l38 release same\n' > $T/wbox/helpers.list
@@ -107,6 +111,7 @@ want FAIL:"-tags prov_test"       "normal build with prov_test helper"   $(mk r2
 want FAIL:"prov_test marker"      "normal build, marker only"            $(mk r2m $T/h-mark $V)
 want FAIL:"killpoint strings"     "normal build, killpoint string only"  $(mk r2k $T/h-kp $V)
 want FAIL:"carries the se-fail seam" "normal build, se-fail seam string only" $(mk r2s $T/h-sef $V)
+want FAIL:"seam directory path"   "normal build, seam directory string only" $(mk r2d $T/h-dir $V)
 want FAIL:"carries BATMAN_WBOX"   "normal build with BATMAN_WBOX line"   $(mk r3 $T/h-rel $V x)
 want FAIL:"witness strings"       "normal build with a witness string"   $(mk r4 $T/h-rel $V "" WBOX-x-00000000)
 printf '#!/bin/sh\nexit 1\n' > $T/h-sh; chmod 755 $T/h-sh
