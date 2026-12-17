@@ -9,7 +9,7 @@ on bat0. Not sent upstream (D20).
 Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmission ended
 --- /dev/null
 +++ b/feeds/openmanet/openmanetd/patches/901-batman-343-comms.patch
-@@ -0,0 +1,3459 @@
+@@ -0,0 +1,3512 @@
 +Batman #343 mesh PTT (design review: Batman-P#38; winson3QQ/Batman#343): openmanetd comms patches P1-P7.
 +P1 transmit limit (comms.maxTxSeconds, default 120; warning at max-10 s; a release is needed after the limit and
 +   after a restart), P2 the first talker keeps the floor for 400 ms, P3 a supervisor loop (back-off, reasons, panics
@@ -162,13 +162,15 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	d, err := malgo.InitDevice(ctx.Context, cfg, malgo.DeviceCallbacks{Data: onData})
 +diff --git a/internal/comms/batman343_cleanup_test.go b/internal/comms/batman343_cleanup_test.go
 +new file mode 100644
-+index 0000000..93136fc
++index 0000000..3aaf960
 +--- /dev/null
 ++++ b/internal/comms/batman343_cleanup_test.go
-+@@ -0,0 +1,60 @@
++@@ -0,0 +1,87 @@
 ++package comms
 ++
 ++import (
+++	"errors"
+++	"os"
 ++	"go/ast"
 ++	"go/parser"
 ++	"go/token"
@@ -225,6 +227,31 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	}
 ++
 ++	t.Fatal("startHardwareAudio not found in lifecycle.go")
+++}
+++
+++// Batman #343 P5 (firmware#55 review): in-run audio recovery never runs the strap-less card detection in openvlm
+++// mode, even if ALSA_CARD is empty; only SelectOpenVLMCard may set it. roip keeps the detection.
+++func TestBatman343_RecoveryNeverDetectsCardInOpenVLMMode(t *testing.T) {
+++	t.Setenv("ALSA_CARD", "")
+++	_ = os.Unsetenv("ALSA_CARD")
+++
+++	for _, tc := range []struct {
+++		source string
+++		want   int
+++	}{{"openvlm", 0}, {controlSourceROIP, 1}} {
+++		calls := 0
+++		cfg := &CommsConfig{ControlSource: tc.source}
+++		cfg.detectALSACardFn = func() { calls++ }
+++		cfg.startHardwareAudioFn = func(*CommsRuntime) (func(), error) { return nil, errors.New("no audio") }
+++
+++		if cfg.tryAudioRecovery(&CommsRuntime{}, 1) {
+++			t.Fatalf("%s: recovery reported audio up", tc.source)
+++		}
+++
+++		if calls != tc.want {
+++			t.Errorf("%s: card detection ran %d times, want %d", tc.source, calls, tc.want)
+++		}
+++	}
 ++}
 +diff --git a/internal/comms/batman343_panic_test.go b/internal/comms/batman343_panic_test.go
 +new file mode 100644
@@ -2920,7 +2947,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + // CM108 family table.
 + func isCM108Product(pid uint16) bool {
 +diff --git a/internal/comms/lifecycle.go b/internal/comms/lifecycle.go
-+index 808dc59..3315046 100644
++index 808dc59..23977a4 100644
 +--- a/internal/comms/lifecycle.go
 ++++ b/internal/comms/lifecycle.go
 +@@ -2,6 +2,7 @@ package comms
@@ -2957,7 +2984,18 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 
 + 	return wrapped, nil
 + }
-+@@ -321,7 +318,13 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -252,8 +249,9 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
++ // consecutive failure logs at Debug so a permanently absent dongle doesn't
++ // produce ~17k Warn lines/day. Returns true when audio is up.
++ func (cfg *CommsConfig) tryAudioRecovery(rt *CommsRuntime, attempt int) bool {
+++	// Batman #343 P5: with openvlm only SelectOpenVLMCard (strap checked) sets ALSA_CARD; recovery never picks one.
++ 	if os.Getenv("ALSA_CARD") == "" &&
++-		(cfg.ControlSource == defaultCtrlSrc || cfg.ControlSource == controlSourceROIP) &&
+++		cfg.ControlSource == controlSourceROIP &&
++ 		(attempt == 1 || attempt%recoveryDetectEveryNth == 0) {
++ 		cfg.detectALSACard()
++ 	}
++@@ -321,7 +319,13 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 	cfg.applyDefaults()
 + 
 + 	if cfg.ControlSource != controlSourceWeb {
@@ -2972,7 +3010,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 			control.DetectAndSetALSACard(cfg.Log)
 + 		}
 + 	}
-+@@ -361,10 +364,12 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -361,10 +365,12 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 		beepStop[i] = int16(math.Sin(2*math.Pi*600*float64(i)/float64(audiopool.SampleRate)) * beepAmp)
 + 	}
 + 
@@ -2986,7 +3024,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + 
 + 	// Per-port decoders: allocated after buildNetwork so every
-+@@ -383,6 +388,10 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -383,6 +389,10 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 		Ports:           ports,
 + 		BeepBufferStart: beepStart,
 + 		BeepBufferStop:  beepStop,
@@ -2997,7 +3035,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + 
 + 	rt.LocalIP.Store(&localIP)
-+@@ -436,9 +445,41 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -436,9 +446,41 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 	}()
 + 
 + 	// ── run loop ───────────────────────────────────────────────────────────
@@ -3342,6 +3380,21 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 				}
 + 			}
 + 		}
++diff --git a/internal/comms/transmit_test.go b/internal/comms/transmit_test.go
++index b9374fb..62fd3a5 100644
++--- a/internal/comms/transmit_test.go
+++++ b/internal/comms/transmit_test.go
++@@ -971,7 +971,9 @@ func TestTryAudioRecovery_DetectionGate(t *testing.T) {
++ 			detectCalls := 0
++ 			cfg := &CommsConfig{
++ 				Log:           zerolog.Nop(),
++-				ControlSource: defaultCtrlSrc,
+++				// Batman #343 P5: openvlm never detects in recovery (TestBatman343_RecoveryNeverDetectsCardInOpenVLMMode);
+++				// the ALSA_CARD gate is checked with roip.
+++				ControlSource: controlSourceROIP,
++ 				detectALSACardFn: func() {
++ 					detectCalls++
++ 				},
 +diff --git a/internal/config/batman343.go b/internal/config/batman343.go
 +new file mode 100644
 +index 0000000..5c4bc6b
