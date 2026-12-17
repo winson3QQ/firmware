@@ -9,7 +9,7 @@ on bat0. Not sent upstream (D20).
 Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmission ended
 --- /dev/null
 +++ b/feeds/openmanet/openmanetd/patches/901-batman-343-comms.patch
-@@ -0,0 +1,3167 @@
+@@ -0,0 +1,3182 @@
 +Batman #343 mesh PTT (design review: Batman-P#38; winson3QQ/Batman#343): openmanetd comms patches P1-P7.
 +P1 transmit limit (comms.maxTxSeconds, default 120; warning at max-10 s; a release is needed after the limit and
 +   after a restart), P2 the first talker keeps the floor for 400 ms, P3 a supervisor loop (back-off, reasons, panics
@@ -220,10 +220,10 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++}
 +diff --git a/internal/comms/batman343_review_test.go b/internal/comms/batman343_review_test.go
 +new file mode 100644
-+index 0000000..1258e5d
++index 0000000..496e266
 +--- /dev/null
 ++++ b/internal/comms/batman343_review_test.go
-+@@ -0,0 +1,332 @@
++@@ -0,0 +1,347 @@
 ++package comms
 ++
 ++// Batman #343, firmware#53 review fixes (code review MAJOR 2, 5, 6; MINOR 7-12; NIT 13, 14; security notes on P4).
@@ -556,6 +556,21 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		t.Errorf("end at %v, want about %v (max units)", endAt, 15*u)
 ++	}
 ++}
+++
+++// P4 / #41 (owner 2026-12-17): the status file is not inside #41's DB tmpfs (/tmp/run/openmanetd, mounted by
+++// Batman's batman-omd-db). The DB there is fed from the mesh with no ageing; a flood fills the mount until a reboot,
+++// and a status file in it could no longer be written ("status unknown" with no visible cause). Its own directory.
+++func TestBatman343_StatusPathOutsideDBMount(t *testing.T) {
+++	const dbMount = "/tmp/run/openmanetd" // batman-omd-db's MDIR (Batman feed/batman-provision/files/etc/init.d)
+++
+++	if commsStatusPath == dbMount || strings.HasPrefix(commsStatusPath, dbMount+"/") {
+++		t.Errorf("commsStatusPath %q is inside #41's DB tmpfs %s", commsStatusPath, dbMount)
+++	}
+++
+++	if !strings.HasPrefix(commsStatusPath, "/tmp/run/") {
+++		t.Errorf("commsStatusPath %q is not under the root-only /tmp/run", commsStatusPath)
+++	}
+++}
 +diff --git a/internal/comms/batman343_rx.go b/internal/comms/batman343_rx.go
 +new file mode 100644
 +index 0000000..f050d49
@@ -825,7 +840,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++}
 +diff --git a/internal/comms/batman343_sup.go b/internal/comms/batman343_sup.go
 +new file mode 100644
-+index 0000000..59e8409
++index 0000000..3226bd1
 +--- /dev/null
 ++++ b/internal/comms/batman343_sup.go
 +@@ -0,0 +1,627 @@
@@ -860,7 +875,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++)
 ++
 ++const (
-++	commsStatusPath  = "/tmp/run/openmanetd/comms-status"
+++	commsStatusPath  = "/tmp/run/openmanetd-comms/comms-status" // its own directory, not #41's DB tmpfs (owner 2026-12-17)
 ++	statusEvery      = 5 * time.Second
 ++	addrWatchEvery   = 5 * time.Second
 ++	panicsToLongWait = 5
