@@ -9,7 +9,7 @@ on bat0. Not sent upstream (D20).
 Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmission ended
 --- /dev/null
 +++ b/feeds/openmanet/openmanetd/patches/901-batman-343-comms.patch
-@@ -0,0 +1,2405 @@
+@@ -0,0 +1,2404 @@
 +Batman #343 mesh PTT (design review: Batman-P#38; winson3QQ/Batman#343): openmanetd comms patches P1-P7.
 +P1 transmit limit (comms.maxTxSeconds, default 120; warning at max-10 s; a release is needed after the limit and
 +   after a restart), P2 the first talker keeps the floor for 400 ms, P3 a supervisor loop (back-off, reasons, panics
@@ -1415,10 +1415,10 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++}
 +diff --git a/internal/comms/batman343_tx_test.go b/internal/comms/batman343_tx_test.go
 +new file mode 100644
-+index 0000000..4876281
++index 0000000..a32173f
 +--- /dev/null
 ++++ b/internal/comms/batman343_tx_test.go
-+@@ -0,0 +1,205 @@
++@@ -0,0 +1,204 @@
 ++package comms
 ++
 ++// Batman #343 (design review: Batman-P#38), openmanetd patch P1 — the transmit limit (D6), and the rule that a stuck
@@ -1522,9 +1522,8 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	waitFor(t, "the warning beep at max-10", time.Second, func() bool { return beepQueued(rt, rt.BeepBufferWarn) })
 ++	waitFor(t, "the limit ends the transmission", time.Second, func() bool { return int(stream.dis.Load()) == 1 })
 ++
-++	if cfg.isBroadcasting(rt) {
-++		t.Fatal("still broadcasting after the limit")
-++	}
+++	// endTransmission closes the TX gate (dis) before it clears Broadcasting: wait for both, never sample in between
+++	waitFor(t, "broadcasting cleared after the limit", time.Second, func() bool { return !cfg.isBroadcasting(rt) })
 ++
 ++	src.ch <- control.PTTDown // a second press while still held: ignored
 ++	time.Sleep(50 * time.Millisecond)
