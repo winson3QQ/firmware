@@ -1,0 +1,2437 @@
+From: Batman <noreply@batman.invalid>
+Subject: [PATCH] openmanetd: mesh PTT on by default, with a transmit limit, supervisor and status (Batman #343)
+
+winson3QQ/Batman#343 (design review: Batman-P#38): voice is on by default (comms.enable true, controlSource
+openvlm, maxTxSeconds 120, playbackLatencyMs 20 — P0, in sample_config.yml like 0014's init change) and openmanetd
+carries the #343 comms patches P1-P7 as a package patch (901, after 0016's 900). Batman's batman-comms.nft keeps voice
+on bat0. Not sent upstream (D20).
+
+Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmission ended
+--- /dev/null
++++ b/feeds/openmanet/openmanetd/patches/901-batman-343-comms.patch
+@@ -0,0 +1,2405 @@
++Batman #343 mesh PTT (design review: Batman-P#38; winson3QQ/Batman#343): openmanetd comms patches P1-P7.
++P1 transmit limit (comms.maxTxSeconds, default 120; warning at max-10 s; a release is needed after the limit and
++   after a restart), P2 the first talker keeps the floor for 400 ms, P3 a supervisor loop (back-off, reasons, panics
++   end a round not the process), P4 /tmp/run/openmanetd/comms-status, P5 only an OpenVLM with the GPIO1 strap and its
++   own sound card, P6 only Opus voice (PT 111, 1..400 bytes) marks the channel busy, P7 a collision tone.
++Not sent upstream (owner decision D20).
++
++diff --git a/internal/comms/audio/batman343_guard.go b/internal/comms/audio/batman343_guard.go
++new file mode 100644
++index 0000000..715414f
++--- /dev/null
+++++ b/internal/comms/audio/batman343_guard.go
++@@ -0,0 +1,51 @@
+++package audio
+++
+++// Batman #343 (design review: Batman-P#38) P3: panics inside the audio callbacks (malgo's C threads) and the encoder
+++// goroutine are recovered here: the output is silence and the hook (set by comms for the running round) is told, so
+++// the round ends instead of the process. A crash inside C (cgo) cannot be recovered (V3).
+++
+++import "sync/atomic"
+++
+++var panicHook atomic.Pointer[func(where string, v any)]
+++
+++// SetPanicHook installs the function told about a recovered panic (nil removes it). It must not block.
+++func SetPanicHook(h func(where string, v any)) {
+++	if h == nil {
+++		panicHook.Store(nil)
+++
+++		return
+++	}
+++
+++	panicHook.Store(&h)
+++}
+++
+++func reportPanic(where string, v any) {
+++	if h := panicHook.Load(); h != nil {
+++		(*h)(where, v)
+++	}
+++}
+++
+++// ReportPanicForTest drives the hook as a recovered callback panic would (tests of the supervisor).
+++func ReportPanicForTest(where string, v any) { reportPanic(where, v) }
+++
+++// guard runs f; on a panic out is zeroed (silence) and the hook is told.
+++func guard(where string, out []byte, f func()) {
+++	defer func() {
+++		if r := recover(); r != nil {
+++			for i := range out {
+++				out[i] = 0
+++			}
+++
+++			reportPanic(where, r)
+++		}
+++	}()
+++
+++	f()
+++}
+++
+++// recoverTo is deferred by goroutines of this package.
+++func recoverTo(where string) {
+++	if r := recover(); r != nil {
+++		reportPanic(where, r)
+++	}
+++}
++diff --git a/internal/comms/audio/batman343_guard_test.go b/internal/comms/audio/batman343_guard_test.go
++new file mode 100644
++index 0000000..0842289
++--- /dev/null
+++++ b/internal/comms/audio/batman343_guard_test.go
++@@ -0,0 +1,33 @@
+++package audio
+++
+++// Batman #343 P3 (T12): a panic inside an audio callback (malgo's C thread) is recovered: the output is silence and
+++// the supervisor is told, so it ends the round instead of the process dying. Written before the code.
+++
+++import "testing"
+++
+++func TestBatman343_GuardSilencesAndReports(t *testing.T) {
+++	var where []string
+++
+++	SetPanicHook(func(w string, _ any) { where = append(where, w) })
+++	defer SetPanicHook(nil)
+++
+++	out := []byte{1, 2, 3, 4}
+++	guard("playback", out, func() { panic("injected") })
+++
+++	for i, b := range out {
+++		if b != 0 {
+++			t.Fatalf("out[%d] = %d after a panic, want silence", i, b)
+++		}
+++	}
+++
+++	if len(where) != 1 || where[0] != "playback" {
+++		t.Fatalf("hook calls %v, want [playback]", where)
+++	}
+++
+++	out = []byte{5, 6}
+++	guard("playback", out, func() {})
+++
+++	if out[0] != 5 || len(where) != 1 {
+++		t.Fatal("a callback that does not panic was changed or reported")
+++	}
+++}
++diff --git a/internal/comms/audio/encoder.go b/internal/comms/audio/encoder.go
++index 0be9f0e..252e8ee 100644
++--- a/internal/comms/audio/encoder.go
+++++ b/internal/comms/audio/encoder.go
++@@ -161,7 +161,7 @@ func NewBroadcastEncoder(deps Deps, open captureOpener) (*BroadcastEncoder, erro
++ 
++ 	be.s = s
++ 
++-	go be.encodeLoop()
+++	go func() { defer recoverTo("encoder"); be.encodeLoop() }() // Batman #343 P3
++ 
++ 	return be, nil
++ }
++diff --git a/internal/comms/audio/malgo_capture.go b/internal/comms/audio/malgo_capture.go
++index a985e07..02cf0eb 100644
++--- a/internal/comms/audio/malgo_capture.go
+++++ b/internal/comms/audio/malgo_capture.go
++@@ -79,8 +79,10 @@ func openMalgoCapture(
++ 			return
++ 		}
++ 
++-		src := int16View(in, int(frameCount)*int(channels))
++-		captureChunk(stream, src, onFrame)
+++		guard("capture", nil, func() { // Batman #343 P3
+++			src := int16View(in, int(frameCount)*int(channels))
+++			captureChunk(stream, src, onFrame)
+++		})
++ 	}
++ 
++ 	d, err := malgo.InitDevice(ctx.Context, cfg, malgo.DeviceCallbacks{Data: onData})
++diff --git a/internal/comms/audio/malgo_playback.go b/internal/comms/audio/malgo_playback.go
++index e21f063..68eaadb 100644
++--- a/internal/comms/audio/malgo_playback.go
+++++ b/internal/comms/audio/malgo_playback.go
++@@ -131,8 +131,10 @@ func openMalgoPlayback(
++ 			return
++ 		}
++ 
++-		samples := int16View(out, int(frameCount)*int(channels))
++-		chunker.drain(samples)
+++		guard("playback", out, func() { // Batman #343 P3
+++			samples := int16View(out, int(frameCount)*int(channels))
+++			chunker.drain(samples)
+++		})
++ 	}
++ 
++ 	d, err := malgo.InitDevice(ctx.Context, cfg, malgo.DeviceCallbacks{Data: onData})
++diff --git a/internal/comms/batman343_panic_test.go b/internal/comms/batman343_panic_test.go
++new file mode 100644
++index 0000000..790f42e
++--- /dev/null
+++++ b/internal/comms/batman343_panic_test.go
++@@ -0,0 +1,52 @@
+++package comms
+++
+++// Batman #343 P3 (T12, TR-4, TR-11): a panic in a goroutine of the round ends that round — counted as a panic by the
+++// supervisor — and the process goes on. Written before the code.
+++
+++import (
+++	"context"
+++	"testing"
+++	"time"
+++
+++	"github.com/rs/zerolog"
+++
+++	"github.com/openmanet/openmanetd/internal/comms/audio"
+++)
+++
+++func TestBatman343_GoroutinePanicEndsRound(t *testing.T) {
+++	cfg := &CommsConfig{Log: zerolog.Nop()}
+++	m := supManager(func(ctx context.Context) error {
+++		reportUp(ctx)
+++		cfg.safeGo(ctx, "test", func() { panic("injected in a goroutine") })
+++		<-ctx.Done()
+++
+++		return nil
+++	})
+++	if err := m.Enable(); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	defer m.Disable()
+++
+++	waitFor(t, "a panic counted", 2*time.Second, func() bool { return m.Status().Panics >= 1 })
+++}
+++
+++func TestBatman343_AudioCallbackPanicEndsRound(t *testing.T) {
+++	m := supManager(func(ctx context.Context) error {
+++		reportUp(ctx)
+++		installAudioPanicHook(ctx)
+++		defer audio.SetPanicHook(nil)
+++
+++		audio.ReportPanicForTest("playback", "injected in the playback callback")
+++		<-ctx.Done()
+++
+++		return nil
+++	})
+++	if err := m.Enable(); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	defer m.Disable()
+++
+++	waitFor(t, "a panic counted", 2*time.Second, func() bool { return m.Status().Panics >= 1 })
+++}
++diff --git a/internal/comms/batman343_rx.go b/internal/comms/batman343_rx.go
++new file mode 100644
++index 0000000..d0fa83b
++--- /dev/null
+++++ b/internal/comms/batman343_rx.go
++@@ -0,0 +1,77 @@
+++package comms
+++
+++// Batman #343 (design review: Batman-P#38) receive-side patches:
+++//   P6 a datagram that is not Opus voice (payload type 111, 1..400 bytes) is dropped and counted; it never marks the
+++//      channel busy. Only accidents and malformed packets: a well-formed packet is still processed.
+++//   P7 while this node transmits, the first packet from anyone else sounds the collision tone (once per transmission)
+++//      and counts a collision. Runs before P2, so a talker the floor drops is still heard as a collision (R3-A9).
+++//   P2 per port, the first talker keeps the floor: another SSRC within 400 ms of the holder's last packet is dropped
+++//      and counted, does not mark the channel busy and never reaches the jitter buffer. Only accidents (D13).
+++
+++import (
+++	"net/netip"
+++	"time"
+++
+++	pionrtp "github.com/pion/rtp"
+++)
+++
+++const (
+++	batmanVoicePT         = 111
+++	batmanVoiceMaxPayload = 400
+++	batmanFloorHold       = 400 * time.Millisecond
+++	batmanFloorLogEvery   = 10 * time.Second
+++)
+++
+++type batmanFloor struct {
+++	last    time.Time
+++	lastLog time.Time
+++	ssrc    uint32
+++	set     bool
+++}
+++
+++// setFloor gives the floor to ssrc as if its last packet arrived at t (tests; before receiveLoop starts).
+++func (pc *PortChannel) setFloor(ssrc uint32, t time.Time) {
+++	pc.floor = batmanFloor{ssrc: ssrc, last: t, set: true}
+++}
+++
+++func (cfg *CommsConfig) batman343Accept(pc *PortChannel, rt *CommsRuntime, pkt *pionrtp.Packet, src netip.Addr) bool {
+++	if pkt.PayloadType != batmanVoicePT || len(pkt.Payload) == 0 || len(pkt.Payload) > batmanVoiceMaxPayload {
+++		pc.RxBadPkts.Add(1)
+++
+++		return false
+++	}
+++
+++	if rt.Broadcasting.Load() && rt.collidedThisTx.CompareAndSwap(false, true) {
+++		rt.Collisions.Add(1)
+++
+++		if len(rt.BeepBufferCollision) > 0 && pc.PlaybackBuffer != nil {
+++			select {
+++			case pc.PlaybackBuffer <- rt.BeepBufferCollision:
+++			default:
+++			}
+++		}
+++	}
+++
+++	now := time.Now()
+++	f := &pc.floor
+++
+++	if f.set && pkt.SSRC != f.ssrc && now.Sub(f.last) < batmanFloorHold {
+++		pc.RxFloorDrops.Add(1)
+++
+++		if now.Sub(f.lastLog) >= batmanFloorLogEvery {
+++			f.lastLog = now
+++			cfg.Log.Info().Uint32("holder_ssrc", f.ssrc).Uint32("other_ssrc", pkt.SSRC).Str("other_src", src.String()).
+++				Msg("comms: a second talker while the floor is held; dropped (first talker keeps the floor)")
+++		}
+++
+++		return false
+++	}
+++
+++	f.ssrc, f.last, f.set = pkt.SSRC, now, true
+++
+++	s := src.String()
+++	rt.rxLastSrc.Store(&s)
+++	rt.rxLastAt.Store(uptimeSeconds())
+++
+++	return true
+++}
++diff --git a/internal/comms/batman343_rx_test.go b/internal/comms/batman343_rx_test.go
++new file mode 100644
++index 0000000..223a8b8
++--- /dev/null
+++++ b/internal/comms/batman343_rx_test.go
++@@ -0,0 +1,177 @@
+++package comms
+++
+++// Batman #343 (design review: Batman-P#38), openmanetd patches P6 (check before counting), P2 (lock the first talker
+++// for 400 ms, D13) and P7 (collision tone, D14) on the receive path (trace IC-2, SC-3, ST-S5, TR-5, TR-6, TR-9,
+++// ID-1, T13, T14). Written before the code: on openmanetd 1.3.10 every RTP packet marks the channel busy and goes to
+++// the jitter buffer, so these FAIL (negative control).
+++
+++import (
+++	"context"
+++	"net/netip"
+++	"testing"
+++	"time"
+++
+++	pionrtp "github.com/pion/rtp"
+++	"github.com/rs/zerolog"
+++
+++	"github.com/openmanet/openmanetd/internal/comms/rtp"
+++)
+++
+++func rtpRaw(t *testing.T, pt uint8, ssrc uint32, seq uint16, n int) []byte {
+++	t.Helper()
+++
+++	p := pionrtp.Packet{
+++		Header:  pionrtp.Header{Version: 2, PayloadType: pt, SequenceNumber: seq, Timestamp: uint32(seq) * rtp.FrameSamples, SSRC: ssrc},
+++		Payload: make([]byte, n),
+++	}
+++	for i := range p.Payload {
+++		p.Payload[i] = 0x5a
+++	}
+++
+++	raw, err := p.Marshal()
+++	if err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	return raw
+++}
+++
+++var (
+++	talkerA = netip.MustParseAddrPort("10.41.7.1:38801")
+++	talkerB = netip.MustParseAddrPort("10.41.7.2:38801")
+++)
+++
+++// feed runs receiveLoop over pkts (with the given runtime prepared by prep) and returns once all are consumed.
+++func feed(t *testing.T, cfg *CommsConfig, prep func(*CommsRuntime, *PortChannel), pkts ...mockPacket) (*CommsRuntime, *PortChannel) {
+++	t.Helper()
+++
+++	reader := newMockReader(pkts...)
+++	pc := &PortChannel{cfg: McastPortConfig{Send: true, Receive: true}, Receiver: rtp.NewSwappableReceiver(reader)}
+++	pc.SendEnabled.Store(true)
+++	pc.ReceiveEnabled.Store(true)
+++	pc.PlaybackBuffer = make(chan []int16, 32)
+++	rt := &CommsRuntime{Ports: []*PortChannel{pc}, BeepBufferCollision: []int16{5, 5}}
+++
+++	if prep != nil {
+++		prep(rt, pc)
+++	}
+++
+++	ctx, cancel := context.WithCancel(context.Background())
+++	done := make(chan struct{})
+++
+++	go func() { defer close(done); cfg.receiveLoop(ctx, pc, rt) }()
+++
+++	deadline := time.Now().Add(2 * time.Second)
+++	for time.Now().Before(deadline) && reader.remaining() > 0 {
+++		time.Sleep(2 * time.Millisecond)
+++	}
+++
+++	time.Sleep(20 * time.Millisecond) // the last packet is past the read, let its handling finish
+++	cancel()
+++	pc.Receiver.Close()
+++	<-done
+++
+++	return rt, pc
+++}
+++
+++// P6 / T14: wrong PT, empty payload, payload over 400 bytes -> dropped and counted, the channel does not go busy.
+++func TestBatman343_BadPacketsDoNotMarkBusy(t *testing.T) {
+++	cfg := &CommsConfig{Log: zerolog.Nop(), Loopback: true}
+++	for _, c := range []struct {
+++		name string
+++		raw  []byte
+++	}{
+++		{"payload type 0", rtpRaw(t, 0, 1, 1, 40)},
+++		{"empty payload", rtpRaw(t, 111, 1, 1, 0)},
+++		{"401-byte payload", rtpRaw(t, 111, 1, 1, 401)},
+++	} {
+++		_, pc := feed(t, cfg, nil, mockPacket{data: c.raw, src: talkerA})
+++		if pc.RxGate.LastUnixNano() != 0 {
+++			t.Errorf("%s: marked the channel busy", c.name)
+++		}
+++
+++		if pc.RxBadPkts.Load() != 1 {
+++			t.Errorf("%s: RxBadPkts = %d, want 1", c.name, pc.RxBadPkts.Load())
+++		}
+++	}
+++	// the control: a 400-byte Opus packet is voice
+++	_, pc := feed(t, cfg, nil, mockPacket{data: rtpRaw(t, 111, 1, 1, 400), src: talkerA})
+++	if pc.RxGate.LastUnixNano() == 0 || pc.RxBadPkts.Load() != 0 {
+++		t.Errorf("a 400-byte PT 111 packet: busy=%v bad=%d, want busy and 0 bad", pc.RxGate.LastUnixNano() != 0, pc.RxBadPkts.Load())
+++	}
+++}
+++
+++// P2 / T13 / TR-6: a second talker within 400 ms of the first is dropped and counted; it does not reach the jitter
+++// buffer and does not move the floor.
+++func TestBatman343_FloorKeepsFirstTalker(t *testing.T) {
+++	cfg := &CommsConfig{Log: zerolog.Nop(), Loopback: true}
+++	_, pc := feed(t, cfg, nil,
+++		mockPacket{data: rtpRaw(t, 111, 0xA, 1, 40), src: talkerA},
+++		mockPacket{data: rtpRaw(t, 111, 0xB, 1, 40), src: talkerB},
+++		mockPacket{data: rtpRaw(t, 111, 0xA, 2, 40), src: talkerA},
+++		mockPacket{data: rtpRaw(t, 111, 0xB, 2, 40), src: talkerB},
+++	)
+++
+++	if got := pc.RxFloorDrops.Load(); got != 2 {
+++		t.Errorf("RxFloorDrops = %d, want 2 (both of B's packets)", got)
+++	}
+++
+++	if got := pc.RxPushed.Load(); got != 2 {
+++		t.Errorf("RxPushed = %d, want 2 (A's packets only)", got)
+++	}
+++}
+++
+++// P2 / TR-5: after 400 ms of silence from the floor holder, a new talker takes the floor.
+++func TestBatman343_FloorFreesAfter400ms(t *testing.T) {
+++	cfg := &CommsConfig{Log: zerolog.Nop(), Loopback: true}
+++	_, pc := feed(t, cfg, func(_ *CommsRuntime, pc *PortChannel) {
+++		pc.setFloor(0xA, time.Now().Add(-500*time.Millisecond))
+++	}, mockPacket{data: rtpRaw(t, 111, 0xB, 1, 40), src: talkerB})
+++
+++	if pc.RxFloorDrops.Load() != 0 || pc.RxPushed.Load() != 1 {
+++		t.Errorf("after 500 ms of silence: floor drops %d pushed %d, want 0 and 1", pc.RxFloorDrops.Load(), pc.RxPushed.Load())
+++	}
+++}
+++
+++// P7 / T13 / TR-9: while this node transmits, another talker's packet sounds the collision tone once per
+++// transmission and counts one collision.
+++func TestBatman343_CollisionToneOncePerTransmission(t *testing.T) {
+++	cfg := &CommsConfig{Log: zerolog.Nop(), Loopback: true}
+++	rt, pc := feed(t, cfg, func(rt *CommsRuntime, _ *PortChannel) { rt.Broadcasting.Store(true) },
+++		mockPacket{data: rtpRaw(t, 111, 0xB, 1, 40), src: talkerB},
+++		mockPacket{data: rtpRaw(t, 111, 0xB, 2, 40), src: talkerB},
+++	)
+++
+++	if got := rt.Collisions.Load(); got != 1 {
+++		t.Errorf("Collisions = %d, want 1 (one per transmission)", got)
+++	}
+++
+++	n := 0
+++
+++	for len(pc.PlaybackBuffer) > 0 {
+++		if f := <-pc.PlaybackBuffer; len(f) == 2 && f[0] == 5 {
+++			n++
+++		}
+++	}
+++
+++	if n != 1 {
+++		t.Errorf("collision tone queued %d times, want 1", n)
+++	}
+++}
+++
+++// ID-1 (R3-A9): P7 runs before P2 — a talker the floor would drop still sounds the collision tone.
+++func TestBatman343_CollisionBeforeFloor(t *testing.T) {
+++	cfg := &CommsConfig{Log: zerolog.Nop(), Loopback: true}
+++	rt, pc := feed(t, cfg, func(rt *CommsRuntime, pc *PortChannel) {
+++		pc.setFloor(0xA, time.Now())
+++		rt.Broadcasting.Store(true)
+++	}, mockPacket{data: rtpRaw(t, 111, 0xB, 1, 40), src: talkerB})
+++
+++	if rt.Collisions.Load() != 1 {
+++		t.Errorf("Collisions = %d, want 1: the floor dropped the packet before the collision check", rt.Collisions.Load())
+++	}
+++
+++	if pc.RxFloorDrops.Load() != 1 {
+++		t.Errorf("RxFloorDrops = %d, want 1", pc.RxFloorDrops.Load())
+++	}
+++}
++diff --git a/internal/comms/batman343_sup.go b/internal/comms/batman343_sup.go
++new file mode 100644
++index 0000000..bb82b66
++--- /dev/null
+++++ b/internal/comms/batman343_sup.go
++@@ -0,0 +1,519 @@
+++package comms
+++
+++// Batman #343 (design review: Batman-P#38) patches P3 (supervisor) and P4 (status file).
+++//
+++// P3: Enable starts a supervisor goroutine that calls start(ctx) in a loop. A round that returns while ctx is live is
+++// a failure: its reason is recorded (waiting(reason)) and the next round waits a back-off that doubles from
+++// backoffBase to backoffMax and resets after a round that stayed up for stableAfter. A panic ends the round, not the
+++// process; the fifth panic within panicWindow switches to backoff_panic with panicBackoff between rounds until a
+++// round stays up for stableAfter. The supervisor never stops for good. Its state is in atomics: IsRunning and
+++// Status never take m.mu, so a Disable holding m.mu while it waits for done cannot deadlock against them.
+++// P4: the status file (root, 0644, key=value lines, temp file + rename) is rewritten every 5 s in every state.
+++
+++import (
+++	"context"
+++	"errors"
+++	"fmt"
+++	"net"
+++	"os"
+++	"strconv"
+++	"strings"
+++	"sync/atomic"
+++	"time"
+++
+++	"github.com/openmanet/openmanetd/internal/comms/audio"
+++	"github.com/openmanet/openmanetd/internal/comms/control"
+++)
+++
+++const (
+++	commsStatusPath  = "/tmp/run/openmanetd/comms-status"
+++	statusEvery      = 5 * time.Second
+++	addrWatchEvery   = 5 * time.Second
+++	panicsToLongWait = 5
+++)
+++
+++var waitReasons = map[string]bool{"none": true, "no_iface": true, "no_ipv4": true, "listen": true,
+++	"no_openvlm": true, "hid": true, "panic": true, "config": true}
+++
+++type waitErr struct {
+++	err    error
+++	reason string
+++}
+++
+++func (e *waitErr) Error() string { return e.reason + ": " + e.err.Error() }
+++func (e *waitErr) Unwrap() error { return e.err }
+++
+++// newWaitErr tags err with one of the fixed reasons; an unknown reason becomes "config".
+++func newWaitErr(reason string, err error) error {
+++	if !waitReasons[reason] {
+++		reason = "config"
+++	}
+++
+++	return &waitErr{reason: reason, err: err}
+++}
+++
+++func reasonOf(err error) string {
+++	var w *waitErr
+++	if errors.As(err, &w) {
+++		return w.reason
+++	}
+++
+++	return "config"
+++}
+++
+++// netReason sorts a buildNetwork failure: no interface, no IPv4 address on it, or a socket that cannot listen.
+++func netReason(err error) string {
+++	s := strings.ToLower(err.Error())
+++
+++	switch {
+++	case strings.Contains(s, "ipv4") || strings.Contains(s, "no address"):
+++		return "no_ipv4"
+++	case strings.Contains(s, "interface") || strings.Contains(s, "no such device"):
+++		return "no_iface"
+++	default:
+++		return "listen"
+++	}
+++}
+++
+++// sourceEndErr: Run returned with ctx live, so the PTT source closed its channel; its own reason when it has one.
+++func sourceEndErr(src control.EventSource) error {
+++	if es, ok := src.(control.ErrSource); ok {
+++		if err := es.Err(); err != nil {
+++			if errors.Is(err, control.ErrNoOpenVLM) {
+++				return newWaitErr("no_openvlm", err)
+++			}
+++
+++			if errors.Is(err, control.ErrPanic) {
+++				return newWaitErr("panic", err)
+++			}
+++
+++			return newWaitErr("hid", err)
+++		}
+++	}
+++
+++	return newWaitErr("hid", errors.New("the PTT source stopped"))
+++}
+++
+++type supCtxKey struct{}
+++
+++type supRound struct {
+++	onUp     func()
+++	cancel   context.CancelFunc
+++	rt       atomic.Pointer[CommsRuntime]
+++	up       atomic.Bool
+++	panicked atomic.Bool
+++}
+++
+++// roundPanic ends the round a recovered panic happened in (goroutine, timer or audio callback); the supervisor
+++// counts it as a panic. Never blocks.
+++func roundPanic(ctx context.Context, where string, v any, log func(string, any)) {
+++	if log != nil {
+++		log(where, v)
+++	}
+++
+++	if r, ok := ctx.Value(supCtxKey{}).(*supRound); ok {
+++		r.panicked.Store(true)
+++
+++		if r.cancel != nil {
+++			r.cancel()
+++		}
+++	}
+++}
+++
+++// safeGo starts fn in a goroutine whose panic ends the round, not the process (P3).
+++func (cfg *CommsConfig) safeGo(ctx context.Context, where string, fn func()) {
+++	go func() {
+++		defer func() {
+++			if r := recover(); r != nil {
+++				roundPanic(ctx, where, r, func(w string, v any) {
+++					cfg.Log.Error().Str("where", w).Interface("panic", v).Msg("comms: panic recovered; ending this round")
+++				})
+++			}
+++		}()
+++
+++		fn()
+++	}()
+++}
+++
+++// installAudioPanicHook routes recovered audio-callback panics to this round (Start calls it; cleared on return).
+++func installAudioPanicHook(ctx context.Context) {
+++	audio.SetPanicHook(func(where string, v any) { roundPanic(ctx, where, v, nil) })
+++}
+++
+++// reportUp marks the current round as up (Start calls it just before Run); the state changes at once.
+++func reportUp(ctx context.Context) {
+++	if r, ok := ctx.Value(supCtxKey{}).(*supRound); ok && r.up.CompareAndSwap(false, true) && r.onUp != nil {
+++		r.onUp()
+++	}
+++}
+++
+++func batmanSetRuntime(ctx context.Context, rt *CommsRuntime) {
+++	if r, ok := ctx.Value(supCtxKey{}).(*supRound); ok {
+++		r.rt.Store(rt)
+++	}
+++}
+++
+++type supState struct {
+++	st     atomic.Pointer[string]
+++	reason atomic.Pointer[string]
+++	since  atomic.Int64
+++	panics atomic.Int64
+++	round  atomic.Pointer[supRound]
+++}
+++
+++func (s *supState) set(state, reason string) {
+++	if old := s.st.Load(); old == nil || *old != state {
+++		s.since.Store(uptimeSeconds())
+++	}
+++
+++	s.st.Store(&state)
+++	s.reason.Store(&reason)
+++}
+++
+++func (s *supState) state() string {
+++	if p := s.st.Load(); p != nil {
+++		return *p
+++	}
+++
+++	return ""
+++}
+++
+++// CommsStatus is what the status file carries.
+++type CommsStatus struct {
+++	State      string
+++	Reason     string
+++	RxFrom     string
+++	Since      int64
+++	TxSince    int64
+++	RxLast     int64
+++	TotTrips   int64
+++	FloorDrops int64
+++	Collisions int64
+++	Panics     int64
+++}
+++
+++// Status is the supervisor's view with the live round's counters.
+++func (m *CommsManager) Status() CommsStatus {
+++	s := CommsStatus{State: m.sup.state(), Reason: "none", Since: m.sup.since.Load(), Panics: m.sup.panics.Load()}
+++	if p := m.sup.reason.Load(); p != nil {
+++		s.Reason = *p
+++	}
+++
+++	if r := m.sup.round.Load(); r != nil && s.State == "up" {
+++		if rt := r.rt.Load(); rt != nil {
+++			s.TxSince = rt.txSince.Load()
+++			s.RxLast = rt.rxLastAt.Load()
+++			s.TotTrips = rt.TotTrips.Load()
+++			s.Collisions = rt.Collisions.Load()
+++
+++			if p := rt.rxLastSrc.Load(); p != nil {
+++				s.RxFrom = *p
+++			}
+++
+++			for _, pc := range rt.Ports {
+++				s.FloorDrops += pc.RxFloorDrops.Load()
+++			}
+++		}
+++	}
+++
+++	return s
+++}
+++
+++func (m *CommsManager) supervise(ctx context.Context, cc *CommsConfig) {
+++	m.defaultTimings()
+++
+++	backoff := m.backoffBase
+++	var panicTimes []time.Time
+++
+++	stopStatus := m.startStatusWriter(ctx)
+++	defer stopStatus()
+++
+++	for first := true; ctx.Err() == nil; first = false {
+++		if !first {
+++			cc = m.buildFn()
+++		}
+++
+++		round := &supRound{onUp: func() { m.sup.set("up", "none") }}
+++		m.sup.round.Store(round)
+++		rctx, cancel := context.WithCancel(context.WithValue(ctx, supCtxKey{}, round))
+++		round.cancel = cancel
+++
+++		t0 := time.Now()
+++		err, panicked := m.runRound(rctx, cc)
+++		panicked = panicked || round.panicked.Load() || reasonOf(err) == "panic"
+++
+++		cancel()
+++
+++		if ctx.Err() != nil {
+++			return
+++		}
+++
+++		if time.Since(t0) >= m.stableAfter && round.up.Load() {
+++			backoff = m.backoffBase
+++			panicTimes = nil
+++		}
+++
+++		wait := backoff
+++		reason := "none"
+++
+++		if panicked {
+++			now := time.Now()
+++			panicTimes = append(panicTimes, now)
+++
+++			for len(panicTimes) > 0 && now.Sub(panicTimes[0]) > m.panicWindow {
+++				panicTimes = panicTimes[1:]
+++			}
+++
+++			m.sup.panics.Add(1)
+++			reason = "panic"
+++
+++			if len(panicTimes) >= panicsToLongWait {
+++				m.sup.set("backoff_panic", reason)
+++				wait = m.panicBackoff
+++			} else {
+++				m.sup.set("waiting", reason)
+++			}
+++		} else {
+++			if err == nil {
+++				err = errors.New("comms round ended")
+++			}
+++
+++			reason = reasonOf(err)
+++			m.sup.set("waiting", reason)
+++		}
+++
+++		m.logRound(reason, err)
+++
+++		select {
+++		case <-ctx.Done():
+++			return
+++		case <-time.After(wait):
+++		}
+++
+++		if !panicked {
+++			backoff *= 2
+++			if backoff > m.backoffMax {
+++				backoff = m.backoffMax
+++			}
+++		}
+++	}
+++}
+++
+++func (m *CommsManager) runRound(ctx context.Context, cc *CommsConfig) (err error, panicked bool) {
+++	defer func() {
+++		if p := recover(); p != nil {
+++			panicked = true
+++			err = fmt.Errorf("panic: %v", p)
+++		}
+++	}()
+++
+++	return m.startFn(cc)(ctx), false
+++}
+++
+++var lastLoggedReason atomic.Pointer[string]
+++
+++// logRound: the first round with a reason is a Warn, the same reason again only Debug (no log flood).
+++func (m *CommsManager) logRound(reason string, err error) {
+++	if p := lastLoggedReason.Load(); p != nil && *p == reason {
+++		m.logger.Debug().Err(err).Str("reason", reason).Msg("comms: round ended; retrying")
+++
+++		return
+++	}
+++
+++	lastLoggedReason.Store(&reason)
+++	m.logger.Warn().Err(err).Str("reason", reason).Msg("comms: round ended; retrying with back-off")
+++}
+++
+++func (m *CommsManager) startStatusWriter(ctx context.Context) func() {
+++	if m.statusPath == "" {
+++		return func() {}
+++	}
+++
+++	wctx, cancel := context.WithCancel(ctx)
+++	done := make(chan struct{})
+++
+++	go func() {
+++		defer close(done)
+++
+++		t := time.NewTicker(statusEvery)
+++		defer t.Stop()
+++
+++		for {
+++			_ = writeCommsStatus(m.statusPath, m.Status())
+++
+++			select {
+++			case <-wctx.Done():
+++				return
+++			case <-t.C:
+++			}
+++		}
+++	}()
+++
+++	return func() { cancel(); <-done; _ = writeCommsStatus(m.statusPath, m.Status()) }
+++}
+++
+++// defaultTimings fills the production timings when a manager was built without NewCommsManager (tests).
+++func (m *CommsManager) defaultTimings() {
+++	for _, d := range []struct {
+++		p *time.Duration
+++		v time.Duration
+++	}{{&m.backoffBase, 2 * time.Second}, {&m.backoffMax, 60 * time.Second}, {&m.stableAfter, 5 * time.Minute},
+++		{&m.panicWindow, 10 * time.Minute}, {&m.panicBackoff, 10 * time.Minute}} {
+++		if *d.p <= 0 {
+++			*d.p = d.v
+++		}
+++	}
+++}
+++
+++// initialState is what openmanetd shows when it does not enable comms (ST-S2).
+++func initialState(supported, enabled bool, verr error) string {
+++	switch {
+++	case !supported:
+++		return "unsupported"
+++	case !enabled:
+++		return "disabled"
+++	case verr != nil:
+++		return "invalid"
+++	default:
+++		return "waiting"
+++	}
+++}
+++
+++// WriteInitialStatus records the state for a node that does not run comms (called once at start-up), and keeps
+++// the heartbeat going so the reader can tell a live "disabled" from a dead file.
+++func (m *CommsManager) WriteInitialStatus(ctx context.Context, supported, enabled bool, verr error) {
+++	st := initialState(supported, enabled, verr)
+++	if st == "waiting" {
+++		return // Enable runs the supervisor, which writes its own status
+++	}
+++
+++	reason := "none"
+++	if st == "invalid" {
+++		reason = "config"
+++	}
+++
+++	m.sup.set(st, reason)
+++	m.startStatusWriter(ctx)
+++}
+++
+++func writeCommsStatus(path string, s CommsStatus) error {
+++	if !waitReasons[s.Reason] {
+++		s.Reason = "config"
+++	}
+++
+++	clean := func(v string) string {
+++		return strings.Map(func(r rune) rune {
+++			if r < 0x21 || r > 0x7e || r == '=' {
+++				return -1
+++			}
+++
+++			return r
+++		}, v)
+++	}
+++
+++	var b strings.Builder
+++
+++	for _, kv := range [][2]string{
+++		{"state", clean(s.State)}, {"reason", s.Reason}, {"since", strconv.FormatInt(s.Since, 10)},
+++		{"tx_since", strconv.FormatInt(s.TxSince, 10)}, {"rx_from", clean(s.RxFrom)},
+++		{"rx_last", strconv.FormatInt(s.RxLast, 10)}, {"tot_trips", strconv.FormatInt(s.TotTrips, 10)},
+++		{"floor_drops", strconv.FormatInt(s.FloorDrops, 10)}, {"collisions", strconv.FormatInt(s.Collisions, 10)},
+++		{"panics", strconv.FormatInt(s.Panics, 10)},
+++	} {
+++		b.WriteString(kv[0] + "=" + kv[1] + "\n")
+++	}
+++
+++	if err := os.MkdirAll(dirOf(path), 0o755); err != nil {
+++		return err
+++	}
+++
+++	tmp := path + ".tmp"
+++	_ = os.Remove(tmp) // a temp file left by an interrupted write (IT-1)
+++
+++	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
+++		return err
+++	}
+++
+++	if err := os.Chmod(tmp, 0o644); err != nil {
+++		return err
+++	}
+++
+++	return os.Rename(tmp, path)
+++}
+++
+++func dirOf(p string) string {
+++	if i := strings.LastIndexByte(p, '/'); i > 0 {
+++		return p[:i]
+++	}
+++
+++	return "."
+++}
+++
+++func uptimeSeconds() int64 {
+++	b, err := os.ReadFile("/proc/uptime")
+++	if err != nil {
+++		return 0
+++	}
+++
+++	f := strings.Fields(string(b))
+++	if len(f) == 0 {
+++		return 0
+++	}
+++
+++	v, _ := strconv.ParseFloat(f[0], 64)
+++
+++	return int64(v)
+++}
+++
+++// watchAddress ends the round (stop) when the address comms bound to is no longer on its interface (checked every
+++// 5 s, as long as the round runs). The returned flag says that is why the round ended.
+++func (cfg *CommsConfig) watchAddress(ctx context.Context, rt *CommsRuntime, stop context.CancelFunc) *atomic.Bool {
+++	var lost atomic.Bool
+++
+++	go func() {
+++		t := time.NewTicker(addrWatchEvery)
+++		defer t.Stop()
+++
+++		for {
+++			select {
+++			case <-ctx.Done():
+++				return
+++			case <-t.C:
+++				p := rt.LocalIP.Load()
+++				if p == nil || *p == "" || cfg.Iface == "" {
+++					continue
+++				}
+++
+++				if !ifaceHasAddr(cfg.Iface, *p) {
+++					cfg.Log.Warn().Str("iface", cfg.Iface).Str("addr", *p).Msg("comms: bound address gone; ending this round")
+++					lost.Store(true)
+++					stop()
+++
+++					return
+++				}
+++			}
+++		}
+++	}()
+++
+++	return &lost
+++}
+++
+++func ifaceHasAddr(name, addr string) bool {
+++	ifc, err := net.InterfaceByName(name)
+++	if err != nil {
+++		return false
+++	}
+++
+++	as, err := ifc.Addrs()
+++	if err != nil {
+++		return false
+++	}
+++
+++	for _, a := range as {
+++		if n, ok := a.(*net.IPNet); ok && n.IP.String() == addr {
+++			return true
+++		}
+++	}
+++
+++	return false
+++}
++diff --git a/internal/comms/batman343_sup_test.go b/internal/comms/batman343_sup_test.go
++new file mode 100644
++index 0000000..3ddd99d
++--- /dev/null
+++++ b/internal/comms/batman343_sup_test.go
++@@ -0,0 +1,202 @@
+++package comms
+++
+++// Batman #343 (design review: Batman-P#38), openmanetd patches P3 (the comms supervisor loop) and P4 (the status file)
+++// (trace ST-S2, ST-S3, ST-S3p, TR-1..TR-4, TR-11, FR-*, OW-2, OW-3, IT-1, T3, T6, T12, T16 part).
+++// Durations are fields on CommsManager so the tests run in milliseconds; production uses 2 s / 60 s / 10 min / 5 min.
+++// Written before the code: on openmanetd 1.3.10 a failed start is final (the manager calls start once) and there is no
+++// status file, so these FAIL (negative control).
+++
+++import (
+++	"context"
+++	"errors"
+++	"os"
+++	"path/filepath"
+++	"strings"
+++	"sync/atomic"
+++	"testing"
+++	"time"
+++
+++	"github.com/rs/zerolog"
+++)
+++
+++func supManager(start func(ctx context.Context) error) *CommsManager {
+++	m := &CommsManager{
+++		logger:       zerolog.Nop(),
+++		buildFn:      func() *CommsConfig { return &CommsConfig{} },
+++		startFn:      func(_ *CommsConfig) startFunc { return start },
+++		backoffBase:  5 * time.Millisecond,
+++		backoffMax:   40 * time.Millisecond,
+++		stableAfter:  time.Hour,
+++		panicWindow:  time.Hour,
+++		panicBackoff: 300 * time.Millisecond,
+++	}
+++
+++	return m
+++}
+++
+++// T3 / T6 / TR-3: a start that fails is retried with a growing back-off, and the reason is visible.
+++func TestBatman343_SupervisorRetriesWithReason(t *testing.T) {
+++	var calls atomic.Int32
+++
+++	m := supManager(func(_ context.Context) error {
+++		calls.Add(1)
+++
+++		return newWaitErr("no_openvlm", errors.New("no OpenVLM with the strap"))
+++	})
+++	if err := m.Enable(); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	time.Sleep(300 * time.Millisecond)
+++
+++	if calls.Load() < 3 {
+++		t.Errorf("start called %d times in 300 ms, want a retry loop (>= 3)", calls.Load())
+++	}
+++
+++	if s := m.Status(); s.State != "waiting" || s.Reason != "no_openvlm" {
+++		t.Errorf("status = %s(%s), want waiting(no_openvlm)", s.State, s.Reason)
+++	}
+++
+++	if m.IsRunning() {
+++		t.Error("IsRunning is true while waiting: it must be true only when up")
+++	}
+++
+++	t0 := time.Now()
+++	m.Disable()
+++
+++	if d := time.Since(t0); d > time.Second {
+++		t.Errorf("Disable took %v while the supervisor was backing off", d)
+++	}
+++}
+++
+++// TR-2 / TR-3: after failures the next start comes up; the state follows.
+++func TestBatman343_SupervisorComesUp(t *testing.T) {
+++	var calls atomic.Int32
+++
+++	m := supManager(func(ctx context.Context) error {
+++		if calls.Add(1) < 3 {
+++			return newWaitErr("no_iface", errors.New("br-ahwlan missing"))
+++		}
+++
+++		reportUp(ctx)
+++		<-ctx.Done()
+++
+++		return nil
+++	})
+++	if err := m.Enable(); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	defer m.Disable()
+++
+++	waitFor(t, "state up", 2*time.Second, func() bool { return m.Status().State == "up" })
+++
+++	if !m.IsRunning() {
+++		t.Error("IsRunning false while up")
+++	}
+++}
+++
+++// T12 / TR-4 / ST-S3p: a panic ends the round, not the process; the fifth in the window -> backoff_panic with the
+++// long back-off, and the supervisor keeps going (it never stops for good).
+++func TestBatman343_SupervisorSurvivesPanics(t *testing.T) {
+++	var calls atomic.Int32
+++
+++	m := supManager(func(_ context.Context) error {
+++		calls.Add(1)
+++		panic("injected")
+++	})
+++	if err := m.Enable(); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	defer m.Disable()
+++
+++	waitFor(t, "five panics", 2*time.Second, func() bool { return calls.Load() >= 5 })
+++	waitFor(t, "backoff_panic", time.Second, func() bool { return m.Status().State == "backoff_panic" })
+++
+++	n := calls.Load()
+++	time.Sleep(150 * time.Millisecond) // shorter than panicBackoff (300 ms)
+++
+++	if calls.Load() != n {
+++		t.Errorf("start called again %d times inside the panic back-off", calls.Load()-n)
+++	}
+++
+++	waitFor(t, "a try after the panic back-off", 2*time.Second, func() bool { return calls.Load() > n })
+++
+++	if m.Status().Panics < 5 {
+++		t.Errorf("Panics = %d, want >= 5", m.Status().Panics)
+++	}
+++}
+++
+++// ST-S2 / TR-1: the state written at start-up when Enable is never called.
+++func TestBatman343_InitialState(t *testing.T) {
+++	for _, c := range []struct {
+++		supported, enabled bool
+++		verr               error
+++		want               string
+++	}{
+++		{false, true, nil, "unsupported"},
+++		{true, false, nil, "disabled"},
+++		{true, true, errors.New("bad controlSource"), "invalid"},
+++		{true, true, nil, "waiting"},
+++	} {
+++		if got := initialState(c.supported, c.enabled, c.verr); got != c.want {
+++			t.Errorf("supported=%v enabled=%v err=%v -> %q, want %q", c.supported, c.enabled, c.verr, got, c.want)
+++		}
+++	}
+++}
+++
+++// P4 / OW-3 / IT-1: the status file is key=value lines with every key, mode 0644, written by temp file + rename;
+++// a temp file left by an interrupted write does not stop the next write and is never what a reader finds.
+++func TestBatman343_StatusFile(t *testing.T) {
+++	dir := t.TempDir()
+++	path := filepath.Join(dir, "comms-status")
+++
+++	if err := os.WriteFile(path+".tmp", []byte("state=garbage\n"), 0o600); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	s := CommsStatus{State: "waiting", Reason: "listen", Since: 900, TxSince: 0, RxFrom: "10.41.7.2", RxLast: 990,
+++		TotTrips: 1, FloorDrops: 2, Collisions: 3, Panics: 4}
+++	if err := writeCommsStatus(path, s); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	b, err := os.ReadFile(path)
+++	if err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	got := map[string]string{}
+++
+++	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+++		k, v, ok := strings.Cut(l, "=")
+++		if !ok {
+++			t.Fatalf("line %q is not key=value", l)
+++		}
+++
+++		got[k] = v
+++	}
+++
+++	want := map[string]string{"state": "waiting", "reason": "listen", "since": "900", "tx_since": "0",
+++		"rx_from": "10.41.7.2", "rx_last": "990", "tot_trips": "1", "floor_drops": "2", "collisions": "3", "panics": "4"}
+++	for k, v := range want {
+++		if got[k] != v {
+++			t.Errorf("%s = %q, want %q", k, got[k], v)
+++		}
+++	}
+++
+++	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o644 {
+++		t.Errorf("mode %v, want 0644", fi.Mode().Perm())
+++	}
+++
+++	// a reason outside the fixed list never reaches the file
+++	s.Reason = "listen\nstate=up"
+++	if err := writeCommsStatus(path, s); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	if b, _ := os.ReadFile(path); strings.Count(string(b), "state=") != 1 {
+++		t.Errorf("a reason with a newline injected a line: %q", b)
+++	}
+++}
++diff --git a/internal/comms/batman343_tx.go b/internal/comms/batman343_tx.go
++new file mode 100644
++index 0000000..d35ab42
++--- /dev/null
+++++ b/internal/comms/batman343_tx.go
++@@ -0,0 +1,190 @@
+++package comms
+++
+++// Batman #343 (design review: Batman-P#38) patch P1, the transmit limit (D6):
+++//   - a transmission that reaches max-10 s gets a warning tone; at max it is ended (endTransmission) with the time-out
+++//     tone, and a time-out mark is set: PTTDown is ignored until PTTUp (a toggle source: until its next toggle);
+++//   - after a (re)start, for a source that reads a PTT line (control.InitialStater, the OpenVLM), no PTTDown is
+++//     accepted until a PTTUp has been seen or the line was read as released — a PTT stuck down does not transmit again
+++//     for another max seconds. The OpenVLM reports "unknown" and then sends the line state with its first report.
+++// maxTxSeconds: 0 = off; unset or outside 0..3600 -> 120.
+++
+++import (
+++	"math"
+++	"time"
+++
+++	"github.com/openmanet/openmanetd/internal/comms/audiopool"
+++	"github.com/openmanet/openmanetd/internal/comms/control"
+++)
+++
+++const (
+++	batmanMaxTxDefault = 120
+++	batmanMaxTxCeiling = 3600
+++	batmanWarnBefore   = 10
+++)
+++
+++func (cfg *CommsConfig) maxTxSeconds() int {
+++	if !cfg.MaxTxSet || cfg.MaxTxSeconds < 0 || cfg.MaxTxSeconds > batmanMaxTxCeiling {
+++		return batmanMaxTxDefault
+++	}
+++
+++	return cfg.MaxTxSeconds
+++}
+++
+++func (cfg *CommsConfig) unit() time.Duration {
+++	if cfg.txUnit > 0 {
+++		return cfg.txUnit
+++	}
+++
+++	return time.Second
+++}
+++
+++type txLimiter struct {
+++	cfg      *CommsConfig
+++	rt       *CommsRuntime
+++	warnT    *time.Timer
+++	stopT    *time.Timer
+++	warnC    <-chan time.Time
+++	stopC    <-chan time.Time
+++	armed    bool // a release has been seen (or read) since this run began
+++	timedOut bool
+++}
+++
+++func (cfg *CommsConfig) newTxLimiter(rt *CommsRuntime, src control.EventSource) *txLimiter {
+++	// A source that cannot report its line (web, nanoPTT) has no stuck-line case: its presses are always fresh.
+++	l := &txLimiter{cfg: cfg, rt: rt, armed: true}
+++
+++	if is, ok := src.(control.InitialStater); ok {
+++		pressed, known := is.InitialPTT()
+++		l.armed = known && !pressed
+++	}
+++
+++	return l
+++}
+++
+++func (l *txLimiter) allowDown() bool {
+++	if !l.armed {
+++		l.cfg.Log.Info().Msg("comms: PTT down before any release since start; ignored (release and press again)")
+++
+++		return false
+++	}
+++
+++	if l.timedOut {
+++		l.cfg.Log.Debug().Msg("comms: PTT down after the transmit limit, still held; ignored")
+++
+++		return false
+++	}
+++
+++	return true
+++}
+++
+++// allowToggleOn: a toggle source has no release; after a time-out its next toggle only clears the mark.
+++func (l *txLimiter) allowToggleOn() bool {
+++	if l.timedOut {
+++		l.timedOut = false
+++
+++		return false
+++	}
+++
+++	return true
+++}
+++
+++func (l *txLimiter) released() { l.armed = true; l.timedOut = false }
+++
+++// started arms the timers when beginTransmission actually started a transmission.
+++func (l *txLimiter) started() {
+++	if !l.rt.Broadcasting.Load() || l.stopT != nil {
+++		return
+++	}
+++
+++	m := l.cfg.maxTxSeconds()
+++	if m == 0 {
+++		return
+++	}
+++
+++	u := l.cfg.unit()
+++	if m > batmanWarnBefore {
+++		l.warnT = time.NewTimer(time.Duration(m-batmanWarnBefore) * u)
+++		l.warnC = l.warnT.C
+++	}
+++
+++	l.stopT = time.NewTimer(time.Duration(m) * u)
+++	l.stopC = l.stopT.C
+++}
+++
+++func (l *txLimiter) ended() {
+++	if l.rt.Broadcasting.Load() {
+++		return
+++	}
+++
+++	l.stop()
+++}
+++
+++func (l *txLimiter) stop() {
+++	if l.warnT != nil {
+++		l.warnT.Stop()
+++	}
+++
+++	if l.stopT != nil {
+++		l.stopT.Stop()
+++	}
+++
+++	l.warnT, l.stopT, l.warnC, l.stopC = nil, nil, nil, nil
+++}
+++
+++func (l *txLimiter) warn() {
+++	l.warnT, l.warnC = nil, nil
+++
+++	if l.rt.Broadcasting.Load() && len(l.rt.BeepBufferWarn) > 0 {
+++		l.cfg.drainPlaybackBuffer(l.rt)
+++		l.cfg.queueBeep(l.rt, l.rt.BeepBufferWarn)
+++	}
+++}
+++
+++func (l *txLimiter) timeout() {
+++	l.stop()
+++
+++	if !l.rt.Broadcasting.Load() {
+++		return
+++	}
+++
+++	l.cfg.Log.Warn().Int("max_tx_s", l.cfg.maxTxSeconds()).Msg("comms: transmit limit reached; transmission ended (release PTT to talk again)")
+++	l.cfg.endTransmission(l.rt)
+++	l.timedOut = true
+++	l.rt.TotTrips.Add(1)
+++
+++	if len(l.rt.BeepBufferTimeout) > 0 {
+++		for _, pc := range l.rt.Ports {
+++			if pc.PlaybackBuffer != nil {
+++				select {
+++				case pc.PlaybackBuffer <- l.rt.BeepBufferTimeout:
+++				default:
+++				}
+++
+++				break
+++			}
+++		}
+++	}
+++}
+++
+++// batman343Tones: one frame each — warning 1500 Hz, time-out 400 Hz, collision 2000 Hz then 800 Hz (half a frame
+++// each). The owner judges them by ear on the bench (T11, T13).
+++func batman343Tones(amp float64) (warn, timeout, collision []int16) {
+++	n := audiopool.FrameSize
+++	warn, timeout, collision = make([]int16, n), make([]int16, n), make([]int16, n)
+++	sr := float64(audiopool.SampleRate)
+++
+++	for i := 0; i < n; i++ {
+++		t := float64(i) / sr
+++		warn[i] = int16(math.Sin(2*math.Pi*1500*t) * amp)
+++		timeout[i] = int16(math.Sin(2*math.Pi*400*t) * amp)
+++
+++		f := 2000.0
+++		if i >= n/2 {
+++			f = 800
+++		}
+++
+++		collision[i] = int16(math.Sin(2*math.Pi*f*t) * amp)
+++	}
+++
+++	return warn, timeout, collision
+++}
++diff --git a/internal/comms/batman343_tx_test.go b/internal/comms/batman343_tx_test.go
++new file mode 100644
++index 0000000..4876281
++--- /dev/null
+++++ b/internal/comms/batman343_tx_test.go
++@@ -0,0 +1,205 @@
+++package comms
+++
+++// Batman #343 (design review: Batman-P#38), openmanetd patch P1 — the transmit limit (D6), and the rule that a stuck
+++// PTT does not transmit again after a restart (trace IC-1, ST-S7, TR-8, TR-10, LC-8, T11, T11b, T11c, T11d).
+++// The time unit of maxTxSeconds is cfg.txUnit (1 s in production) so these run in milliseconds.
+++// Written before the code: on openmanetd 1.3.10 there is no limit and no first-press rule (negative control).
+++
+++import (
+++	"context"
+++	"sync/atomic"
+++	"testing"
+++	"time"
+++
+++	"github.com/rs/zerolog"
+++
+++	"github.com/openmanet/openmanetd/internal/comms/control"
+++)
+++
+++// initialSource is a mockEventSource that also reports the PTT line as read when the source opened.
+++type initialSource struct {
+++	ch      chan control.PTTEvent
+++	pressed bool
+++	known   bool
+++}
+++
+++func (s *initialSource) Events(_ context.Context) <-chan control.PTTEvent { return s.ch }
+++func (s *initialSource) InitialPTT() (pressed, known bool)               { return s.pressed, s.known }
+++
+++// atomicStream is a BroadcastCapture whose counters the test reads while Run is still running (race-clean).
+++type atomicStream struct{ en, dis atomic.Int32 }
+++
+++func (a *atomicStream) Start() error { return nil }
+++func (a *atomicStream) Stop() error  { return nil }
+++func (a *atomicStream) Close() error { return nil }
+++func (a *atomicStream) SetTxEnabled(v bool) {
+++	if v {
+++		a.en.Add(1)
+++	} else {
+++		a.dis.Add(1)
+++	}
+++}
+++
+++func newCapRuntime(stream *atomicStream) *CommsRuntime {
+++	rt := newRunRuntime(stream)
+++	rt.BeepBufferWarn = []int16{7, 7}
+++	rt.BeepBufferTimeout = []int16{9, 9, 9}
+++
+++	return rt
+++}
+++
+++// runFor runs Run in the background and returns a stop function that ends it and waits.
+++func runFor(cfg *CommsConfig, rt *CommsRuntime, src control.EventSource) func() {
+++	ctx, cancel := context.WithCancel(context.Background())
+++	done := make(chan struct{})
+++
+++	go func() { defer close(done); cfg.Run(ctx, rt, src) }()
+++
+++	return func() { cancel(); <-done; rt.Ports[0].Receiver.Close() }
+++}
+++
+++func waitFor(t *testing.T, what string, d time.Duration, f func() bool) {
+++	t.Helper()
+++
+++	deadline := time.Now().Add(d)
+++	for time.Now().Before(deadline) {
+++		if f() {
+++			return
+++		}
+++
+++		time.Sleep(2 * time.Millisecond)
+++	}
+++
+++	t.Fatalf("timed out waiting for: %s", what)
+++}
+++
+++func beepQueued(rt *CommsRuntime, beep []int16) bool {
+++	for {
+++		select {
+++		case f := <-rt.Ports[0].PlaybackBuffer:
+++			if len(f) >= len(beep) && f[0] == beep[0] && f[len(beep)-1] == beep[len(beep)-1] {
+++				return true
+++			}
+++		default:
+++			return false
+++		}
+++	}
+++}
+++
+++// T11: held past the limit -> warned at max-10, stopped at max, presses ignored until released, then it talks again.
+++func TestBatman343_TxLimitStopsAndNeedsRelease(t *testing.T) {
+++	stream := &atomicStream{}
+++	rt := newCapRuntime(stream)
+++	cfg := &CommsConfig{Log: zerolog.Nop(), PttStartDelayMs: -1, MaxTxSeconds: 12, MaxTxSet: true, txUnit: 10 * time.Millisecond}
+++	src := &initialSource{ch: make(chan control.PTTEvent, 4), known: true}
+++	stop := runFor(cfg, rt, src)
+++
+++	defer stop()
+++
+++	src.ch <- control.PTTDown
+++	waitFor(t, "transmission starts", time.Second, func() bool { return int(stream.en.Load()) == 1 })
+++	waitFor(t, "the warning beep at max-10", time.Second, func() bool { return beepQueued(rt, rt.BeepBufferWarn) })
+++	waitFor(t, "the limit ends the transmission", time.Second, func() bool { return int(stream.dis.Load()) == 1 })
+++
+++	if cfg.isBroadcasting(rt) {
+++		t.Fatal("still broadcasting after the limit")
+++	}
+++
+++	src.ch <- control.PTTDown // a second press while still held: ignored
+++	time.Sleep(50 * time.Millisecond)
+++
+++	if int(stream.en.Load()) != 1 {
+++		t.Fatalf("a press after the limit, without a release, started a transmission (%d)", int(stream.en.Load()))
+++	}
+++
+++	src.ch <- control.PTTUp
+++	src.ch <- control.PTTDown
+++	waitFor(t, "release then press talks again", time.Second, func() bool { return int(stream.en.Load()) == 2 })
+++}
+++
+++// T11b: maxTxSeconds 0 turns the limit off.
+++func TestBatman343_TxLimitZeroIsOff(t *testing.T) {
+++	stream := &atomicStream{}
+++	rt := newCapRuntime(stream)
+++	cfg := &CommsConfig{Log: zerolog.Nop(), PttStartDelayMs: -1, MaxTxSeconds: 0, MaxTxSet: true, txUnit: time.Millisecond}
+++	src := &initialSource{ch: make(chan control.PTTEvent, 1), known: true}
+++	stop := runFor(cfg, rt, src)
+++
+++	defer stop()
+++
+++	src.ch <- control.PTTDown
+++	waitFor(t, "transmission starts", time.Second, func() bool { return int(stream.en.Load()) == 1 })
+++	time.Sleep(300 * time.Millisecond) // 300 units: far past the default 120
+++
+++	if int(stream.dis.Load()) != 0 || !cfg.isBroadcasting(rt) {
+++		t.Fatal("maxTxSeconds 0 still stopped the transmission")
+++	}
+++}
+++
+++// IC-1: unset or outside 0..3600 -> 120.
+++func TestBatman343_TxLimitDefault(t *testing.T) {
+++	for _, c := range []struct {
+++		n    int
+++		set  bool
+++		want int
+++	}{{0, false, 120}, {-1, true, 120}, {3601, true, 120}, {0, true, 0}, {30, true, 30}, {3600, true, 3600}} {
+++		cfg := &CommsConfig{MaxTxSeconds: c.n, MaxTxSet: c.set}
+++		if got := cfg.maxTxSeconds(); got != c.want {
+++			t.Errorf("maxTxSeconds=%d set=%v -> %d, want %d", c.n, c.set, got, c.want)
+++		}
+++	}
+++}
+++
+++// T11c / TR-8: after a restart the line may still be held; no transmission until a release has been seen.
+++func TestBatman343_FirstPressNeedsReleaseAfterRestart(t *testing.T) {
+++	stream := &atomicStream{}
+++	rt := newCapRuntime(stream)
+++	cfg := &CommsConfig{Log: zerolog.Nop(), PttStartDelayMs: -1} // no settle wait: a refused press shows within 50 ms
+++	src := &initialSource{ch: make(chan control.PTTEvent, 3), known: false} // the source could not read the line
+++	stop := runFor(cfg, rt, src)
+++
+++	defer stop()
+++
+++	src.ch <- control.PTTDown // stuck PTT reported right after the restart
+++	time.Sleep(50 * time.Millisecond)
+++
+++	if int(stream.en.Load()) != 0 {
+++		t.Fatal("transmitted on the first press after a restart without a release")
+++	}
+++
+++	src.ch <- control.PTTUp
+++	src.ch <- control.PTTDown
+++	waitFor(t, "release then press talks", time.Second, func() bool { return int(stream.en.Load()) == 1 })
+++}
+++
+++// T11d: the source read the line as released when it opened -> the first press is accepted.
+++func TestBatman343_FirstPressAcceptedWhenLineReadLow(t *testing.T) {
+++	stream := &atomicStream{}
+++	rt := newCapRuntime(stream)
+++	cfg := &CommsConfig{Log: zerolog.Nop(), PttStartDelayMs: -1} // no settle wait: a refused press shows within 50 ms
+++	src := &initialSource{ch: make(chan control.PTTEvent, 1), known: true, pressed: false}
+++	stop := runFor(cfg, rt, src)
+++
+++	defer stop()
+++
+++	src.ch <- control.PTTDown
+++	waitFor(t, "first press talks", time.Second, func() bool { return int(stream.en.Load()) == 1 })
+++}
+++
+++// T11d, the other side: the line read as pressed when the source opened -> held, not a new press.
+++func TestBatman343_FirstPressRefusedWhenLineReadHigh(t *testing.T) {
+++	stream := &atomicStream{}
+++	rt := newCapRuntime(stream)
+++	cfg := &CommsConfig{Log: zerolog.Nop(), PttStartDelayMs: -1} // no settle wait: a refused press shows within 50 ms
+++	src := &initialSource{ch: make(chan control.PTTEvent, 1), known: true, pressed: true}
+++	stop := runFor(cfg, rt, src)
+++
+++	defer stop()
+++
+++	src.ch <- control.PTTDown
+++	time.Sleep(50 * time.Millisecond)
+++
+++	if int(stream.en.Load()) != 0 {
+++		t.Fatal("transmitted while the line was held when the source opened")
+++	}
+++}
++diff --git a/internal/comms/config.go b/internal/comms/config.go
++index 56a3699..36b5ca3 100644
++--- a/internal/comms/config.go
+++++ b/internal/comms/config.go
++@@ -48,6 +48,17 @@ type CommsRuntime struct { //nolint:govet // fieldalignment: mu must sit directl
++ 	Ports           []*PortChannel
++ 	BeepBufferStart []int16
++ 	BeepBufferStop  []int16
+++	// Batman #343: P1 warning and time-out tones, P7 collision tone (nil = silent), and the collision count.
+++	BeepBufferWarn      []int16
+++	BeepBufferTimeout   []int16
+++	BeepBufferCollision []int16
+++	Collisions          atomic.Int64
+++	collidedThisTx      atomic.Bool
+++	// Batman #343 P4: what the status file shows (uptime seconds; 0 = none)
+++	TotTrips  atomic.Int64
+++	txSince   atomic.Int64
+++	rxLastAt  atomic.Int64
+++	rxLastSrc atomic.Pointer[string]
++ 	// PlaybackOutputLatency is the actual output latency the backend
++ 	// granted when the per-port playback streams were opened. The TX
++ 	// path uses it in beginTransmission to delay SetTxEnabled(true)
++@@ -102,6 +113,12 @@ func (rt *CommsRuntime) SetBroadcast(bs BroadcastCapture) {
++ // owned by *Service (returned by Start via SetDefault) so the static
++ // config and the per-startup runtime have distinct lifetimes.
++ type CommsConfig struct {
+++	// Batman #343 P1: the transmit limit in seconds (comms.maxTxSeconds; 0 = off; unset or outside 0..3600 -> 120)
+++	// and the unit of those seconds (zero value = 1 s; tests shorten it).
+++	MaxTxSeconds int
+++	MaxTxSet     bool
+++	txUnit       time.Duration
+++
++ 	Log        zerolog.Logger
++ 	AuxHandler control.AuxEventHandler
++ 	Interrupt  chan os.Signal
++diff --git a/internal/comms/control/batman343_strap.go b/internal/comms/control/batman343_strap.go
++new file mode 100644
++index 0000000..465169a
++--- /dev/null
+++++ b/internal/comms/control/batman343_strap.go
++@@ -0,0 +1,69 @@
+++package control
+++
+++// Batman #343 (design review: Batman-P#38) patch P5: only a CM108 that reads GPIO1 high (the OpenVLM strap) is used,
+++// and the sound card is the one on that same USB device (its sysfs ALSA index), never the first card that matches
+++// the VID/PID. ALSA_CARD is cleared before every selection, so a card left by an earlier round is not kept.
+++
+++import (
+++	"errors"
+++	"os"
+++	"strconv"
+++
+++	"github.com/rs/zerolog"
+++
+++	"github.com/openmanet/openmanetd/internal/comms/device"
+++)
+++
+++// ErrNoOpenVLM: no CM108 with the strap and its own sound card is present.
+++var ErrNoOpenVLM = errors.New("no OpenVLM with the GPIO1 strap")
+++
+++// ErrPanic: a source's goroutine panicked (Batman #343 P3).
+++var ErrPanic = errors.New("PTT source panicked")
+++
+++func selectOpenVLM(descs []device.CM108Descriptor) (device.CM108Descriptor, bool) {
+++	for _, d := range descs {
+++		if d.IsOpenVLM && d.HIDPath != "" && d.ALSACardIdx >= 0 {
+++			return d, true
+++		}
+++	}
+++
+++	return device.CM108Descriptor{}, false
+++}
+++
+++func applyOpenVLMCard(d device.CM108Descriptor) error {
+++	if err := os.Unsetenv("ALSA_CARD"); err != nil {
+++		return err
+++	}
+++
+++	return os.Setenv("ALSA_CARD", strconv.Itoa(d.ALSACardIdx))
+++}
+++
+++// SelectOpenVLMCard finds the strapped OpenVLM and points ALSA_CARD at its own sound card; ErrNoOpenVLM when none.
+++func SelectOpenVLMCard(log zerolog.Logger) error {
+++	_ = os.Unsetenv("ALSA_CARD")
+++
+++	descs, err := device.DiscoverCM108(os.DirFS("/sys"))
+++	if err != nil {
+++		return errors.Join(ErrNoOpenVLM, err)
+++	}
+++
+++	for i := range descs {
+++		ok, idErr := device.CheckOpenVLMIdentity(descs[i], nil)
+++		if idErr == nil {
+++			descs[i].IsOpenVLM = ok
+++		}
+++	}
+++
+++	d, ok := selectOpenVLM(descs)
+++	if !ok {
+++		return ErrNoOpenVLM
+++	}
+++
+++	if err := applyOpenVLMCard(d); err != nil {
+++		return err
+++	}
+++
+++	log.Info().Int("ALSA_CARD", d.ALSACardIdx).Str("hid_path", d.HIDPath).Msg("OpenVLM: strapped device selected; its own sound card")
+++
+++	return nil
+++}
++diff --git a/internal/comms/control/batman343_strap_test.go b/internal/comms/control/batman343_strap_test.go
++new file mode 100644
++index 0000000..420fcfb
++--- /dev/null
+++++ b/internal/comms/control/batman343_strap_test.go
++@@ -0,0 +1,48 @@
+++package control
+++
+++// Batman #343 (design review: Batman-P#38), openmanetd patch P5 — only an OpenVLM with the GPIO1 strap is used, and
+++// its sound card is the one on the same USB device (trace FR-no_openvlm, OW-5, T20, T20b). Written before the code:
+++// on openmanetd 1.3.10 the first CM108 with a sound card is taken, strap or not, and ALSA_CARD set earlier is kept
+++// (F14), so these FAIL (negative control).
+++
+++import (
+++	"os"
+++	"testing"
+++
+++	"github.com/openmanet/openmanetd/internal/comms/device"
+++)
+++
+++func TestBatman343_SelectOnlyStrappedOpenVLM(t *testing.T) {
+++	plain := device.CM108Descriptor{HIDPath: "/dev/hidraw0", ALSACardIdx: 1, Serial: "PLAIN", IsOpenVLM: false}
+++	vlm := device.CM108Descriptor{HIDPath: "/dev/hidraw1", ALSACardIdx: 2, Serial: "VLM", IsOpenVLM: true}
+++
+++	d, ok := selectOpenVLM([]device.CM108Descriptor{plain, vlm})
+++	if !ok || d.HIDPath != "/dev/hidraw1" || d.ALSACardIdx != 2 {
+++		t.Fatalf("selected %+v ok=%v, want the strapped one (hidraw1, card 2)", d, ok)
+++	}
+++
+++	if _, ok := selectOpenVLM([]device.CM108Descriptor{plain}); ok {
+++		t.Fatal("a plain CM108 without the strap was selected (want no_openvlm)")
+++	}
+++
+++	noCard := vlm
+++	noCard.ALSACardIdx = -1
+++
+++	if _, ok := selectOpenVLM([]device.CM108Descriptor{noCard}); ok {
+++		t.Fatal("an OpenVLM without its own sound card was selected")
+++	}
+++}
+++
+++// T20b / OW-5: a stale ALSA_CARD (the plain dongle's, from an earlier round) is replaced by the selected device's card.
+++func TestBatman343_ALSACardFromSelectedDevice(t *testing.T) {
+++	t.Setenv("ALSA_CARD", "1")
+++
+++	vlm := device.CM108Descriptor{HIDPath: "/dev/hidraw1", ALSACardIdx: 2, Serial: "VLM", IsOpenVLM: true}
+++	if err := applyOpenVLMCard(vlm); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	if got := os.Getenv("ALSA_CARD"); got != "2" {
+++		t.Fatalf("ALSA_CARD = %q, want 2 (the selected device's own card)", got)
+++	}
+++}
++diff --git a/internal/comms/control/event.go b/internal/comms/control/event.go
++index 7bde61c..989e0c8 100644
++--- a/internal/comms/control/event.go
+++++ b/internal/comms/control/event.go
++@@ -27,3 +27,14 @@ const (
++ type EventSource interface {
++ 	Events(ctx context.Context) <-chan PTTEvent
++ }
+++
+++// InitialStater is implemented by a source that can read the PTT line when it opens (Batman #343 P1): known=false
+++// when it could not; pressed=true when the line is held. Run accepts no PTTDown until a release has been seen or read.
+++type InitialStater interface {
+++	InitialPTT() (pressed, known bool)
+++}
+++
+++// ErrSource is implemented by a source that can say why its Events channel closed (Batman #343 P3).
+++type ErrSource interface {
+++	Err() error
+++}
++diff --git a/internal/comms/control/openvlm.go b/internal/comms/control/openvlm.go
++index 2f02f3c..b8ac8ec 100644
++--- a/internal/comms/control/openvlm.go
+++++ b/internal/comms/control/openvlm.go
++@@ -2,6 +2,7 @@ package control
++ 
++ import (
++ 	"context"
+++	"errors"
++ 	"fmt"
++ 	"io/fs"
++ 	"os"
++@@ -9,6 +10,7 @@ import (
++ 	"strconv"
++ 	"strings"
++ 	"sync"
+++	"sync/atomic"
++ 	"time"
++ 
++ 	"github.com/rs/zerolog"
++@@ -135,8 +137,28 @@ type OpenVLMSource struct {
++ 	log    zerolog.Logger
++ 	opener HIDOpener
++ 	auxCh  chan AuxEvent
+++	err    atomic.Pointer[error] // Batman #343 P3: why Events' channel closed (ErrSource)
+++	// Batman #343 P5: the CM108 scan (sysfs in production; a seam for unit tests)
+++	discover func() ([]device.CM108Descriptor, error)
++ }
++ 
+++// InitialPTT implements InitialStater (Batman #343 P1): the line is unknown until the first HID report, which
+++// Events always sends (PTTDown or PTTUp) — so a PTT held across a restart is not taken as a new press.
+++func (s *OpenVLMSource) InitialPTT() (pressed, known bool) { return false, false }
+++
+++func sysfsCM108() ([]device.CM108Descriptor, error) { return device.DiscoverCM108(os.DirFS("/sys")) }
+++
+++// Err implements ErrSource (Batman #343 P3).
+++func (s *OpenVLMSource) Err() error {
+++	if p := s.err.Load(); p != nil {
+++		return *p
+++	}
+++
+++	return nil
+++}
+++
+++func (s *OpenVLMSource) fail(err error) { s.err.Store(&err) }
+++
++ const openvlmAuxBufSize = 8
++ 
++ // NewOpenVLMSource constructs an OpenVLMSource backed by the real HIDAPI library.
++@@ -145,9 +167,10 @@ func NewOpenVLMSource(log zerolog.Logger) EventSource {
++ 		OpenVLMVendorID, OpenVLMProductID)
++ 
++ 	return &OpenVLMSource{
++-		log:    log,
++-		opener: DefaultHIDOpener,
++-		auxCh:  make(chan AuxEvent, openvlmAuxBufSize),
+++		log:      log,
+++		opener:   DefaultHIDOpener,
+++		auxCh:    make(chan AuxEvent, openvlmAuxBufSize),
+++		discover: sysfsCM108,
++ 	}
++ }
++ 
++@@ -158,6 +181,10 @@ func NewOpenVLMSourceWithOpener(opener HIDOpener, log zerolog.Logger) EventSourc
++ 		log:    log,
++ 		opener: opener,
++ 		auxCh:  make(chan AuxEvent, openvlmAuxBufSize),
+++		// Batman #343 P5: the unit tests' device is a strapped OpenVLM with its own card
+++		discover: func() ([]device.CM108Descriptor, error) {
+++			return []device.CM108Descriptor{{HIDPath: "/dev/hidraw-test", ALSACardIdx: 0, IsOpenVLM: true}}, nil
+++		},
++ 	}
++ }
++ 
++@@ -183,11 +210,20 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++ 	go func() {
++ 		defer close(ch)
++ 		defer close(s.auxCh)
+++		defer func() { // Batman #343 P3: a panic here ends the source with a reason; the supervisor counts it
+++			if r := recover(); r != nil {
+++				s.fail(fmt.Errorf("%w: %v", ErrPanic, r))
+++			}
+++		}()
++ 
++ 		preferredSerial := ""
++ 
++-		if descs, dErr := device.DiscoverCM108(os.DirFS("/sys")); dErr == nil {
+++		if descs, dErr := s.discover(); dErr == nil {
++ 			for i := range descs {
+++				if descs[i].IsOpenVLM {
+++					continue // already identified (the unit-test seam)
+++				}
+++
++ 				ok, idErr := device.CheckOpenVLMIdentity(descs[i], nil)
++ 				if idErr != nil {
++ 					s.log.Debug().Err(idErr).
++@@ -206,10 +242,24 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++ 
++ 			preferredSerial = preferredOpenVLMSerial(descs)
++ 
+++			// Batman #343 P5: never fall back to any CM108 by VID/PID — only the strapped OpenVLM
+++			if _, ok := selectOpenVLM(descs); !ok {
+++				s.fail(ErrNoOpenVLM)
+++				s.log.Warn().Msg("OpenVLM: no CM108 with the GPIO1 strap and its own sound card; not opening any")
+++
+++				return
+++			}
+++
++ 			s.log.Debug().
++ 				Int("cm108_count", len(descs)).
++ 				Str("preferred_serial", preferredSerial).
++ 				Msg("OpenVLM: unified CM108 descriptor scan")
+++		} else {
+++			// Batman #343 P5: a failed scan cannot show the strap: fail closed, never open any CM108
+++			s.fail(errors.Join(ErrNoOpenVLM, dErr))
+++			s.log.Warn().Err(dErr).Msg("OpenVLM: CM108 scan failed; not opening any")
+++
+++			return
++ 		}
++ 
++ 		dev, err := s.opener(OpenVLMVendorID, OpenVLMProductID, preferredSerial)
++@@ -217,6 +267,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++ 			s.log.Error().Err(err).
++ 				Msgf("OpenVLM: failed to open HID device VID=0x%04X PID=0x%04X serial=%q",
++ 					OpenVLMVendorID, OpenVLMProductID, preferredSerial)
+++			s.fail(err)
++ 
++ 			return
++ 		}
++@@ -224,6 +275,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++ 		var closeOnce sync.Once
++ 
++ 		closeDevice := func() {
+++			defer func() { _ = recover() }() // Batman #343 P3: runs from context.AfterFunc too
++ 			closeOnce.Do(func() {
++ 				if cerr := dev.Close(); cerr != nil {
++ 					s.log.Warn().Err(cerr).Msg("OpenVLM: error closing HID device")
++@@ -243,6 +295,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++ 
++ 		buf := make([]byte, OpenVLMReportSize)
++ 		prevGPIO3 := false
+++		firstReport := true // Batman #343 P1: report the line as read at open, so Run knows a release (TR-8)
++ 		prevVolUp := false
++ 		prevVolDn := false
++ 
++@@ -254,6 +307,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++ 				}
++ 
++ 				s.log.Error().Err(readErr).Msg("OpenVLM: HID read error; stopping")
+++				s.fail(readErr)
++ 
++ 				return
++ 			}
++@@ -303,10 +357,12 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++ 				prevVolDn = volDn
++ 			}
++ 
++-			if gpio3 == prevGPIO3 {
+++			if gpio3 == prevGPIO3 && !firstReport {
++ 				continue
++ 			}
++ 
+++			firstReport = false
+++
++ 			prevGPIO3 = gpio3
++ 
++ 			var ev PTTEvent
++diff --git a/internal/comms/control/openvlm_test.go b/internal/comms/control/openvlm_test.go
++index b427bcf..48bfdf9 100644
++--- a/internal/comms/control/openvlm_test.go
+++++ b/internal/comms/control/openvlm_test.go
++@@ -198,8 +198,10 @@ func TestOpenVLMSource_GPIO3_LowReport_NoEvent(t *testing.T) {
++ 	ch := src.Events(ctx)
++ 	events := collectPTTEvents(ch, 200*time.Millisecond)
++ 
++-	if len(events) != 0 {
++-		t.Errorf("expected no events for unchanged LOW state; got %v", events)
+++	// Batman #343 P1: the first report always states the line, so a LOW line gives one PTTUp (the release Run
+++	// needs before it accepts a press); nothing after it while the line stays LOW.
+++	if len(events) != 1 || events[0] != PTTUp {
+++		t.Errorf("expected exactly one PTTUp (the line as read at open); got %v", events)
++ 	}
++ }
++ 
++@@ -422,8 +424,9 @@ func TestOpenVLMSource_VolumeAndPTT_EmitOnTheirOwnChannels(t *testing.T) {
++ 	pttEvents := collectPTTEvents(pttCh, 400*time.Millisecond)
++ 	auxEvents := collectAuxEvents(auxCh, 50*time.Millisecond) // already drained, just to flush
++ 
++-	if len(pttEvents) < 1 || pttEvents[0] != PTTDown {
++-		t.Errorf("expected PTTDown; got %v", pttEvents)
+++	// Batman #343 P1: the first (LOW) report states the line as PTTUp, then the press
+++	if len(pttEvents) != 2 || pttEvents[0] != PTTUp || pttEvents[1] != PTTDown {
+++		t.Errorf("expected [PTTUp PTTDown]; got %v", pttEvents)
++ 	}
++ 
++ 	wantAux := []AuxEvent{VolumeUpPressed, VolumeUpReleased}
++diff --git a/internal/comms/lifecycle.go b/internal/comms/lifecycle.go
++index 808dc59..1b6ea8d 100644
++--- a/internal/comms/lifecycle.go
+++++ b/internal/comms/lifecycle.go
++@@ -2,6 +2,7 @@ package comms
++ 
++ import (
++ 	"context"
+++	"errors"
++ 	"fmt"
++ 	"math"
++ 	"os"
++@@ -321,7 +322,13 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++ 	cfg.applyDefaults()
++ 
++ 	if cfg.ControlSource != controlSourceWeb {
++-		if cfg.ControlSource == defaultCtrlSrc || cfg.ControlSource == controlSourceROIP {
+++		switch cfg.ControlSource {
+++		case defaultCtrlSrc:
+++			// Batman #343 P5: only an OpenVLM with the GPIO1 strap, and the sound card on that same USB device
+++			if err := control.SelectOpenVLMCard(cfg.Log); err != nil {
+++				return newWaitErr("no_openvlm", err)
+++			}
+++		case controlSourceROIP:
++ 			control.DetectAndSetALSACard(cfg.Log)
++ 		}
++ 	}
++@@ -361,10 +368,12 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++ 		beepStop[i] = int16(math.Sin(2*math.Pi*600*float64(i)/float64(audiopool.SampleRate)) * beepAmp)
++ 	}
++ 
+++	beepWarn, beepTimeout, beepCollision := batman343Tones(beepAmp)
+++
++ 	// ── network ────────────────────────────────────────────────────────────
++ 	ports, localIP, netErr := cfg.buildNetwork()
++ 	if netErr != nil {
++-		return fmt.Errorf("comms: failed to set up network: %w", netErr)
+++		return newWaitErr(netReason(netErr), fmt.Errorf("comms: failed to set up network: %w", netErr))
++ 	}
++ 
++ 	// Per-port decoders: allocated after buildNetwork so every
++@@ -383,6 +392,10 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++ 		Ports:           ports,
++ 		BeepBufferStart: beepStart,
++ 		BeepBufferStop:  beepStop,
+++		// Batman #343 P1 / P7
+++		BeepBufferWarn:      beepWarn,
+++		BeepBufferTimeout:   beepTimeout,
+++		BeepBufferCollision: beepCollision,
++ 	}
++ 
++ 	rt.LocalIP.Store(&localIP)
++@@ -436,9 +449,28 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++ 	}()
++ 
++ 	// ── run loop ───────────────────────────────────────────────────────────
++-	cfg.Run(ctx, rt, src)
+++	// Batman #343 P3: the supervisor sees this round as up; the address watch ends it when the bound address goes.
+++	batmanSetRuntime(ctx, rt)
+++	installAudioPanicHook(ctx)
+++	defer audio.SetPanicHook(nil)
+++	reportUp(ctx)
+++
+++	runCtx, stopRun := context.WithCancel(ctx)
+++	defer stopRun()
+++
+++	lost := cfg.watchAddress(runCtx, rt, stopRun)
+++
+++	cfg.Run(runCtx, rt, src)
++ 
++ 	cfg.Log.Info().Msg("comms: subsystem stopped")
++ 
++-	return nil
+++	if ctx.Err() != nil {
+++		return nil
+++	}
+++
+++	if lost.Load() {
+++		return newWaitErr("no_ipv4", errors.New("the bound address left the interface"))
+++	}
+++
+++	return sourceEndErr(src)
++ }
++diff --git a/internal/comms/manager.go b/internal/comms/manager.go
++index 5f227f8..11f2456 100644
++--- a/internal/comms/manager.go
+++++ b/internal/comms/manager.go
++@@ -3,6 +3,7 @@ package comms
++ import (
++ 	"context"
++ 	"sync"
+++	"time"
++ 
++ 	"github.com/rs/zerolog"
++ 
++@@ -33,6 +34,15 @@ type CommsManager struct {
++ 	done    chan struct{}
++ 	mu      sync.Mutex
++ 	running bool
+++
+++	// Batman #343 P3 / P4 (batman343_sup.go): the supervisor's state (atomics, never m.mu) and its timings.
+++	sup          supState
+++	backoffBase  time.Duration
+++	backoffMax   time.Duration
+++	stableAfter  time.Duration
+++	panicWindow  time.Duration
+++	panicBackoff time.Duration
+++	statusPath   string
++ }
++ 
++ // NewCommsManager creates a new CommsManager. The manager is created at
++@@ -47,6 +57,12 @@ func NewCommsManager(cfg *config.Config, logger zerolog.Logger, mixer *alsa.Volu
++ 		startFn: func(cc *CommsConfig) startFunc {
++ 			return cc.Start
++ 		},
+++		backoffBase:  2 * time.Second,
+++		backoffMax:   60 * time.Second,
+++		stableAfter:  5 * time.Minute,
+++		panicWindow:  10 * time.Minute,
+++		panicBackoff: 10 * time.Minute,
+++		statusPath:   commsStatusPath,
++ 	}
++ 	m.buildFn = m.buildCommsConfig
++ 
++@@ -55,7 +71,11 @@ func NewCommsManager(cfg *config.Config, logger zerolog.Logger, mixer *alsa.Volu
++ 
++ // buildCommsConfig reads the current configuration and builds a CommsConfig.
++ func (m *CommsManager) buildCommsConfig() *CommsConfig {
+++	maxTx, maxTxSet := m.cfg.GetCommsMaxTxSeconds()
+++
++ 	return NewComms(CommsConfig{
+++		MaxTxSeconds:             maxTx, // Batman #343 P1
+++		MaxTxSet:                 maxTxSet,
++ 		Log:                      m.logger,
++ 		Enable:                   true, // manager only calls Start when enabling
++ 		Iface:                    m.cfg.GetMeshNetInterface(),
++@@ -143,20 +163,19 @@ func (m *CommsManager) Enable() error {
++ 	cc := m.buildFn()
++ 
++ 	if err := cc.Validate(); err != nil {
+++		m.sup.set("invalid", "config")
+++
++ 		return err
++ 	}
++ 
++ 	ctx, cancel := context.WithCancel(context.Background())
++ 	done := make(chan struct{})
++ 
++-	start := m.startFn(cc)
++-
+++	// Batman #343 P3: a supervisor loop instead of one start; see batman343_sup.go
++ 	go func() {
++ 		defer close(done)
++ 
++-		if err := start(ctx); err != nil {
++-			m.logger.Error().Err(err).Msg("comms: subsystem exited with error")
++-		}
+++		m.supervise(ctx, cc)
++ 	}()
++ 
++ 	m.cancel = cancel
++@@ -183,13 +202,13 @@ func (m *CommsManager) Disable() {
++ 	m.cancel = nil
++ 	m.done = nil
++ 	m.running = false
+++	m.sup.set("disabled", "none")
++ 	m.logger.Info().Msg("comms: subsystem disabled")
++ }
++ 
++ // IsRunning reports whether the comms subsystem is currently active.
+++// Batman #343 P3: true only while a round is up (not while it waits or backs off). Atomic, so it never waits for a
+++// Disable that holds m.mu.
++ func (m *CommsManager) IsRunning() bool {
++-	m.mu.Lock()
++-	defer m.mu.Unlock()
++-
++-	return m.running
+++	return m.sup.state() == "up"
++ }
++diff --git a/internal/comms/manager_test.go b/internal/comms/manager_test.go
++index 78a3252..da438aa 100644
++--- a/internal/comms/manager_test.go
+++++ b/internal/comms/manager_test.go
++@@ -24,6 +24,7 @@ func fakeStartFunc(called *atomic.Bool) func(*CommsConfig) startFunc {
++ 	return func(_ *CommsConfig) startFunc {
++ 		return func(ctx context.Context) error {
++ 			called.Store(true)
+++			reportUp(ctx) // Batman #343 P3: IsRunning is true only while a round is up
++ 			<-ctx.Done()
++ 
++ 			return nil
++@@ -82,6 +83,8 @@ func TestCommsManager_EnableIdempotent(t *testing.T) {
++ 		t.Fatalf("second Enable() error: %v", err)
++ 	}
++ 
+++	waitFor(t, "up", time.Second, m.IsRunning) // Batman #343 P3: up is reported by the round, not by Enable
+++
++ 	if !m.IsRunning() {
++ 		t.Fatal("expected IsRunning() to be true")
++ 	}
++diff --git a/internal/comms/mocks_test.go b/internal/comms/mocks_test.go
++index 0aa893a..3bbdf4b 100644
++--- a/internal/comms/mocks_test.go
+++++ b/internal/comms/mocks_test.go
++@@ -271,6 +271,9 @@ func (m *mockEventSource) Events(_ context.Context) <-chan control.PTTEvent {
++ 	return m.ch
++ }
++ 
+++// InitialPTT (Batman #343 P1): the line reads released when the source opens, so the first press is accepted.
+++func (m *mockEventSource) InitialPTT() (pressed, known bool) { return false, true }
+++
++ // ─── mockRTPSender ───────────────────────────────────────────────────────────
++ 
++ // mockRTPSender satisfies RTPSender. Sent payloads accumulate in Payloads.
++diff --git a/internal/comms/port_channel.go b/internal/comms/port_channel.go
++index d252090..3cf3f7e 100644
++--- a/internal/comms/port_channel.go
+++++ b/internal/comms/port_channel.go
++@@ -106,6 +106,11 @@ type PortChannel struct { //nolint:govet // fieldalignment: playbackMu must sit
++ 	RxLoopback        atomic.Int64
++ 	RxPushed          atomic.Int64
++ 	RxPushRejected    atomic.Int64
+++	// Batman #343: P6 counts datagrams that are not voice, P2 the ones a second talker sent while the floor was held.
+++	RxBadPkts    atomic.Int64
+++	RxFloorDrops atomic.Int64
+++	// P2 floor: written and read only by this port's receiveLoop goroutine (setFloor before it starts, in tests).
+++	floor batmanFloor
++ 	WebPoppedSkipped  atomic.Int64
++ 	// QoSDSCP and QoSSOPriority record the QoS marking the kernel actually
++ 	// holds on this port's RTP sender socket (read back after
++@@ -240,7 +245,11 @@ func (pc *PortChannel) armBeepSleep(d time.Duration) {
++ 	defer pc.playbackMu.Unlock()
++ 
++ 	if pc.beepStopTimer == nil {
++-		pc.beepStopTimer = time.AfterFunc(d, pc.stopPlaybackIfDisabled)
+++		pc.beepStopTimer = time.AfterFunc(d, func() { // Batman #343 P3: a timer callback never takes the process down
+++			defer func() { _ = recover() }()
+++
+++			pc.stopPlaybackIfDisabled()
+++		})
++ 
++ 		return
++ 	}
++diff --git a/internal/comms/receive.go b/internal/comms/receive.go
++index 5a17c10..82f1737 100644
++--- a/internal/comms/receive.go
+++++ b/internal/comms/receive.go
++@@ -144,7 +144,7 @@ func (cfg *CommsConfig) receiveLoop(ctx context.Context, pc *PortChannel, rt *Co
++ 	jitter := pc.Jitter
++ 
++ 	if rt.WebBridge != nil {
++-		go cfg.webPlayoutLoop(ctx, pc, jitter, rt)
+++		cfg.safeGo(ctx, "web-playout", func() { cfg.webPlayoutLoop(ctx, pc, jitter, rt) }) // Batman #343 P3
++ 	}
++ 
++ 	// cachedLocalIP caches the parsed form of rt.LocalIP so the loopback
++@@ -270,6 +270,11 @@ func (cfg *CommsConfig) receiveLoop(ctx context.Context, pc *PortChannel, rt *Co
++ 				Msg("comms: RTP packet received")
++ 		}
++ 
+++		// Batman #343: P6 (only voice counts), P7 (collision tone), P2 (first talker keeps the floor), in that order.
+++		if !cfg.batman343Accept(pc, rt, &pkt, src.Addr().Unmap()) {
+++			continue
+++		}
+++
++ 		// Record the arrival time for half-duplex enforcement and prime the
++ 		// cached half-duplex flag immediately so a TX attempt that races
++ 		// the next decay tick still observes the channel as busy.
++diff --git a/internal/comms/rtp/transport.go b/internal/comms/rtp/transport.go
++index d9f367a..f90b50f 100644
++--- a/internal/comms/rtp/transport.go
+++++ b/internal/comms/rtp/transport.go
++@@ -103,7 +103,7 @@ func (s *SwappableSender) SwapAndDeferClose(newW PacketWriter) {
++ 		return
++ 	}
++ 
++-	time.AfterFunc(SwapCloseGrace, func() { _ = closer.Close() })
+++	time.AfterFunc(SwapCloseGrace, func() { defer func() { _ = recover() }(); _ = closer.Close() }) // Batman #343 P3
++ }
++ 
++ // Close closes the current underlying PacketWriter if it implements io.Closer.
++diff --git a/internal/comms/transmit.go b/internal/comms/transmit.go
++index a59fa21..bca052d 100644
++--- a/internal/comms/transmit.go
+++++ b/internal/comms/transmit.go
++@@ -198,6 +198,8 @@ func (cfg *CommsConfig) beginTransmission(rt *CommsRuntime) {
++ 	}
++ 
++ 	rt.Broadcasting.Store(true)
+++	rt.collidedThisTx.Store(false) // Batman #343 P7: one collision tone per transmission
+++	rt.txSince.Store(uptimeSeconds())
++ 
++ 	// Web mode: the browser provides its own audio I/O and UI feedback,
++ 	// so skip beep tones, playback drain, and capture-gate management.
++@@ -245,6 +247,8 @@ func (cfg *CommsConfig) endTransmission(rt *CommsRuntime) {
++ 		return
++ 	}
++ 
+++	rt.txSince.Store(0) // Batman #343 P4
+++
++ 	// Web mode: skip capture-gate management and beep tones.
++ 	if rt.WebBridge != nil {
++ 		cfg.Log.Debug().Msg("End web transmission")
++@@ -283,14 +287,14 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
++ 
++ 	for _, pc := range rt.Ports {
++ 		if pc.Receiver != nil {
++-			go cfg.receiveLoop(ctx, pc, rt)
+++			cfg.safeGo(ctx, "receive", func() { cfg.receiveLoop(ctx, pc, rt) }) // Batman #343 P3
++ 		}
++ 	}
++ 
++-	go cfg.halfDuplexDecayLoop(ctx, rt)
+++	cfg.safeGo(ctx, "half-duplex", func() { cfg.halfDuplexDecayLoop(ctx, rt) })
++ 
++ 	if rt.FECAdapter != nil {
++-		go rt.FECAdapter.Run(ctx)
+++		cfg.safeGo(ctx, "fec", func() { rt.FECAdapter.Run(ctx) })
++ 	}
++ 
++ 	events := src.Events(ctx)
++@@ -302,7 +306,7 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
++ 		// control source closes its aux channel when it dies, and Disable
++ 		// cancels the parent. Run-scoped cancellation would cut the drain
++ 		// short (pinned by TestRun_AuxEvents_DispatchedToHandler).
++-		go cfg.runAuxPump(parentCtx, aux)
+++		cfg.safeGo(parentCtx, "aux", func() { cfg.runAuxPump(parentCtx, aux) })
++ 	}
++ 
++ 	// In-run audio recovery: when hardware audio failed at startup (or the
++@@ -327,8 +331,16 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
++ 		recoverC = recoverTick.C
++ 	}
++ 
+++	// Batman #343 P1: transmit limit and the first-press rule (see batman343_tx.go)
+++	lim := cfg.newTxLimiter(rt, src)
+++	defer lim.stop()
+++
++ 	for {
++ 		select {
+++		case <-lim.warnC:
+++			lim.warn()
+++		case <-lim.stopC:
+++			lim.timeout()
++ 		case <-ctx.Done():
++ 			cfg.Log.Info().Msg("comms context canceled; exiting run loop")
++ 
++@@ -348,16 +360,23 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
++ 
++ 			switch ev {
++ 			case control.PTTDown:
++-				cfg.beginTransmission(rt)
+++				if lim.allowDown() {
+++					cfg.beginTransmission(rt)
+++					lim.started()
+++				}
++ 			case control.PTTUp:
+++				lim.released()
++ 				cfg.endTransmission(rt)
+++				lim.ended()
++ 			case control.PTTToggle:
++ 				if cfg.isBroadcasting(rt) {
++ 					cfg.Log.Debug().Msg("Comm toggle: stopping transmission")
++ 					cfg.endTransmission(rt)
++-				} else {
+++					lim.ended()
+++				} else if lim.allowToggleOn() {
++ 					cfg.Log.Debug().Msg("Comm toggle: starting transmission")
++ 					cfg.beginTransmission(rt)
+++					lim.started()
++ 				}
++ 			}
++ 		}
++diff --git a/internal/config/batman343.go b/internal/config/batman343.go
++new file mode 100644
++index 0000000..8de8cff
++--- /dev/null
+++++ b/internal/config/batman343.go
++@@ -0,0 +1,14 @@
+++package config
+++
+++// GetCommsMaxTxSeconds returns comms.maxTxSeconds and whether it is set (Batman #343 P1; the comms package applies
+++// "0 = off, unset or outside 0..3600 -> 120").
+++func (c *Config) GetCommsMaxTxSeconds() (int, bool) {
+++	c.mu.RLock()
+++	defer c.mu.RUnlock()
+++
+++	if c.v == nil || !c.v.IsSet("comms.maxTxSeconds") {
+++		return 0, false
+++	}
+++
+++	return c.v.GetInt("comms.maxTxSeconds"), true
+++}
++diff --git a/internal/openmanet/openmanet.go b/internal/openmanet/openmanet.go
++index 8f8c839..f128f65 100644
++--- a/internal/openmanet/openmanet.go
+++++ b/internal/openmanet/openmanet.go
++@@ -65,8 +65,13 @@ func Start(staticFS fs.FS) {
++ 	if board.CommsSupported() && cfg.GetCommsEnable() {
++ 		if err := commsManager.Enable(); err != nil {
++ 			log.Error().Err(err).Msg("Failed to enable comms module")
+++			commsManager.WriteInitialStatus(ctx, true, true, err) // Batman #343 P3: invalid
++ 		}
++-	} else if !board.CommsSupported() {
+++	} else {
+++		commsManager.WriteInitialStatus(ctx, board.CommsSupported(), cfg.GetCommsEnable(), nil) // Batman #343 P3
+++	}
+++
+++	if !board.CommsSupported() {
++ 		log.Warn().Msg("Current board does not support Comms features; skipping initialization of comms module")
++ 	}
++ 
+--- a/feeds/openmanet/openmanetd/files/sample_config.yml
++++ b/feeds/openmanet/openmanetd/files/sample_config.yml
+@@ -11,12 +11,16 @@
+   enable: false
+ # Voice Comms
+ # This is only available on hardware that supports it.
+ comms:
+-  enable: false
++  enable: true
+   debug: false
+   # The control source for the Push-to-Talk (PTT) functionality. Options include:
+   # - openvlm: Use a Open Voice Link Module USB audio device for PTT control.
+   # - nanoPTT: Use a NanoPTT device for PTT control.
+   # - web: Use a web-based interface for PTT control.
+   controlSource: openvlm
++  # Batman #343 (D6): a transmission ends after this many seconds; 0 = no limit
++  maxTxSeconds: 120
++  # Batman #343: 20 ms of playback buffer (measured on the bench: 128 ms mouth-to-ear, no audible underrun)
++  playbackLatencyMs: 20
+ 
