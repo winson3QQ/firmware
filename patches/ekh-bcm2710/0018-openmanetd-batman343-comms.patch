@@ -9,7 +9,7 @@ on bat0. Not sent upstream (D20).
 Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmission ended
 --- /dev/null
 +++ b/feeds/openmanet/openmanetd/patches/901-batman-343-comms.patch
-@@ -0,0 +1,3276 @@
+@@ -0,0 +1,3459 @@
 +Batman #343 mesh PTT (design review: Batman-P#38; winson3QQ/Batman#343): openmanetd comms patches P1-P7.
 +P1 transmit limit (comms.maxTxSeconds, default 120; warning at max-10 s; a release is needed after the limit and
 +   after a restart), P2 the first talker keeps the floor for 400 ms, P3 a supervisor loop (back-off, reasons, panics
@@ -160,6 +160,72 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + 
 + 	d, err := malgo.InitDevice(ctx.Context, cfg, malgo.DeviceCallbacks{Data: onData})
++diff --git a/internal/comms/batman343_cleanup_test.go b/internal/comms/batman343_cleanup_test.go
++new file mode 100644
++index 0000000..93136fc
++--- /dev/null
+++++ b/internal/comms/batman343_cleanup_test.go
++@@ -0,0 +1,60 @@
+++package comms
+++
+++import (
+++	"go/ast"
+++	"go/parser"
+++	"go/token"
+++	"testing"
+++)
+++
+++// Batman #343: startHardwareAudio's named result "cleanup" was assigned by ":=" from StartHardware, then replaced by
+++// "return wrapped", so wrapped called itself: a stack overflow at every stop after audio came up (seen on a node:
+++// "fatal error: stack overflow", lifecycle.go:100 repeated, then procd SIGKILL). The wrapper must call the hardware
+++// cleanup exactly once.
+++func TestBatman343_AudioCleanupRunsOnce(t *testing.T) {
+++	calls := 0
+++	w := wrapAudioCleanup(&CommsRuntime{}, func() { calls++ })
+++	w()
+++
+++	if calls != 1 {
+++		t.Fatalf("hardware cleanup ran %d times, want 1", calls)
+++	}
+++}
+++
+++// The structural cause: no closure in startHardwareAudio may refer to its named result "cleanup".
+++func TestBatman343_StartHardwareAudioDoesNotCallItsOwnResult(t *testing.T) {
+++	f, err := parser.ParseFile(token.NewFileSet(), "lifecycle.go", nil, 0)
+++	if err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	for _, d := range f.Decls {
+++		fd, ok := d.(*ast.FuncDecl)
+++		if !ok || fd.Name.Name != "startHardwareAudio" {
+++			continue
+++		}
+++
+++		ast.Inspect(fd.Body, func(n ast.Node) bool {
+++			lit, ok := n.(*ast.FuncLit)
+++			if !ok {
+++				return true
+++			}
+++
+++			ast.Inspect(lit.Body, func(m ast.Node) bool {
+++				if c, ok := m.(*ast.CallExpr); ok {
+++					if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "cleanup" {
+++						t.Errorf("a closure in startHardwareAudio calls %q, its own named result", id.Name)
+++					}
+++				}
+++
+++				return true
+++			})
+++
+++			return true
+++		})
+++
+++		return
+++	}
+++
+++	t.Fatal("startHardwareAudio not found in lifecycle.go")
+++}
 +diff --git a/internal/comms/batman343_panic_test.go b/internal/comms/batman343_panic_test.go
 +new file mode 100644
 +index 0000000..790f42e
@@ -2114,6 +2180,46 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	Log        zerolog.Logger
 + 	AuxHandler control.AuxEventHandler
 + 	Interrupt  chan os.Signal
++diff --git a/internal/comms/control/batman343_mixer_test.go b/internal/comms/control/batman343_mixer_test.go
++new file mode 100644
++index 0000000..acdebe9
++--- /dev/null
+++++ b/internal/comms/control/batman343_mixer_test.go
++@@ -0,0 +1,34 @@
+++package control
+++
+++import (
+++	"os"
+++	"testing"
+++
+++	"github.com/rs/zerolog"
+++)
+++
+++// Batman #343 P5 (firmware#55 review): with controlSource openvlm the mixer never sets ALSA_CARD itself; the old
+++// detection took the first CM108 with a sound card, strap or not, once sysfs discovery worked.
+++func TestBatman343_MixerCardDetector(t *testing.T) {
+++	calls := 0
+++	old := mixerDetectFallback
+++	mixerDetectFallback = func(zerolog.Logger) { calls++; _ = os.Setenv("ALSA_CARD", "7") }
+++	t.Cleanup(func() { mixerDetectFallback = old; _ = os.Unsetenv("ALSA_CARD") })
+++
+++	source := "openvlm"
+++	detect := MixerCardDetector(func() string { return source })
+++
+++	_ = os.Unsetenv("ALSA_CARD")
+++	detect(zerolog.Nop())
+++
+++	if calls != 0 || os.Getenv("ALSA_CARD") != "" {
+++		t.Fatalf("openvlm: fallback called %d times, ALSA_CARD=%q; want 0 and unset", calls, os.Getenv("ALSA_CARD"))
+++	}
+++
+++	source = "roip"
+++	detect(zerolog.Nop())
+++
+++	if calls != 1 || os.Getenv("ALSA_CARD") != "7" {
+++		t.Fatalf("roip: fallback called %d times, ALSA_CARD=%q; want 1 and 7", calls, os.Getenv("ALSA_CARD"))
+++	}
+++}
 +diff --git a/internal/comms/control/batman343_review_test.go b/internal/comms/control/batman343_review_test.go
 +new file mode 100644
 +index 0000000..3033cd4
@@ -2265,10 +2371,10 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++}
 +diff --git a/internal/comms/control/batman343_strap.go b/internal/comms/control/batman343_strap.go
 +new file mode 100644
-+index 0000000..465169a
++index 0000000..953e00e
 +--- /dev/null
 ++++ b/internal/comms/control/batman343_strap.go
-+@@ -0,0 +1,69 @@
++@@ -0,0 +1,89 @@
 ++package control
 ++
 ++// Batman #343 (design review: Batman-P#38) patch P5: only a CM108 that reads GPIO1 high (the OpenVLM strap) is used,
@@ -2337,6 +2443,26 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	log.Info().Int("ALSA_CARD", d.ALSACardIdx).Str("hid_path", d.HIDPath).Msg("OpenVLM: strapped device selected; its own sound card")
 ++
 ++	return nil
+++}
+++
+++// mixerDetectFallback is the card auto-detection the mixer used before #343 (any CM108 VID/PID, no strap); a seam
+++// for tests.
+++var mixerDetectFallback = DetectAndSetALSACard
+++
+++// MixerCardDetector is the mixer's DetectCard (Batman #343 P5, firmware#55 review): with controlSource openvlm,
+++// SelectOpenVLMCard is the only writer of ALSA_CARD, so the mixer never picks a card itself — while no strapped
+++// OpenVLM is present the volume API answers "no card" instead of opening another CM108's mixer. Other control
+++// sources keep the old detection. source is read at each call, so a changed controlSource applies at once.
+++func MixerCardDetector(source func() string) func(zerolog.Logger) {
+++	return func(log zerolog.Logger) {
+++		if source() == "openvlm" {
+++			log.Debug().Msg("OpenVLM: mixer does not pick a sound card; ALSA_CARD is set only for a strapped OpenVLM")
+++
+++			return
+++		}
+++
+++		mixerDetectFallback(log)
+++	}
 ++}
 +diff --git a/internal/comms/control/batman343_strap_test.go b/internal/comms/control/batman343_strap_test.go
 +new file mode 100644
@@ -2701,7 +2827,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++var ReadHIDInput HIDInputReader = defaultHIDInputReader
 +diff --git a/internal/comms/device/batman343_sysfs_test.go b/internal/comms/device/batman343_sysfs_test.go
 +new file mode 100644
-+index 0000000..7b912db
++index 0000000..30b1f60
 +--- /dev/null
 ++++ b/internal/comms/device/batman343_sysfs_test.go
 +@@ -0,0 +1,51 @@
@@ -2714,7 +2840,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++)
 ++
 ++// Batman #343: on a real node /sys/bus/usb/devices holds symlinks into /sys/devices (seen on two bench nodes,
-++// 2026-12-18: ). The MapFS tests have plain directories and never saw that, so a VLM-KW
+++// 2026-12-18: every entry was a symlink, IsDir false). The MapFS tests have plain directories and never saw that, so a VLM-KW
 ++// that reads GPIO1 high was never found and openmanetd rested in waiting(no_openvlm). This test builds the real
 ++// layout with real symlinks on disk.
 ++func TestBatman343_DiscoverFollowsSysfsSymlinks(t *testing.T) {
@@ -2794,7 +2920,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + // CM108 family table.
 + func isCM108Product(pid uint16) bool {
 +diff --git a/internal/comms/lifecycle.go b/internal/comms/lifecycle.go
-+index 808dc59..1f3fe4f 100644
++index 808dc59..3315046 100644
 +--- a/internal/comms/lifecycle.go
 ++++ b/internal/comms/lifecycle.go
 +@@ -2,6 +2,7 @@ package comms
@@ -2805,7 +2931,33 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	"fmt"
 + 	"math"
 + 	"os"
-+@@ -321,7 +322,13 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -69,7 +70,9 @@ func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (cleanup func(), er
++ 		})
++ 	}
++ 
++-	broadcast, cleanup, hwErr := audioInit.StartHardware(slots)
+++	// Batman #343: not "cleanup" — that is this function's named result, so ":=" would assign it, and "return wrapped"
+++	// would make wrapped call itself (stack overflow at every stop after a successful audio init, seen on a node).
+++	broadcast, hwCleanup, hwErr := audioInit.StartHardware(slots)
++ 	if hwErr != nil {
++ 		// The SetStream hooks may have stored streams that StartHardware's
++ 		// unwind already closed; detach them so a later toggle or beep can
++@@ -91,13 +94,7 @@ func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (cleanup func(), er
++ 
++ 	// Detach the per-port streams before the hardware cleanup closes
++ 	// them, for the same freed-device reason as the failure path above.
++-	wrapped := func() {
++-		for _, pc := range rt.Ports {
++-			pc.clearPlaybackStream()
++-		}
++-
++-		cleanup()
++-	}
+++	wrapped := wrapAudioCleanup(rt, hwCleanup)
++ 
++ 	return wrapped, nil
++ }
++@@ -321,7 +318,13 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 	cfg.applyDefaults()
 + 
 + 	if cfg.ControlSource != controlSourceWeb {
@@ -2820,7 +2972,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 			control.DetectAndSetALSACard(cfg.Log)
 + 		}
 + 	}
-+@@ -361,10 +368,12 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -361,10 +364,12 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 		beepStop[i] = int16(math.Sin(2*math.Pi*600*float64(i)/float64(audiopool.SampleRate)) * beepAmp)
 + 	}
 + 
@@ -2834,7 +2986,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + 
 + 	// Per-port decoders: allocated after buildNetwork so every
-+@@ -383,6 +392,10 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -383,6 +388,10 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 		Ports:           ports,
 + 		BeepBufferStart: beepStart,
 + 		BeepBufferStop:  beepStop,
@@ -2845,7 +2997,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + 
 + 	rt.LocalIP.Store(&localIP)
-+@@ -436,9 +449,28 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -436,9 +445,41 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 	}()
 + 
 + 	// ── run loop ───────────────────────────────────────────────────────────
@@ -2875,6 +3027,19 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	}
 ++
 ++	return sourceEndErr(src)
+++}
+++
+++// wrapAudioCleanup detaches the per-port streams, then runs the hardware cleanup once (Batman #343).
+++func wrapAudioCleanup(rt *CommsRuntime, hwCleanup func()) func() {
+++	return func() {
+++		for _, pc := range rt.Ports {
+++			pc.clearPlaybackStream()
+++		}
+++
+++		if hwCleanup != nil {
+++			hwCleanup()
+++		}
+++	}
 + }
 +diff --git a/internal/comms/manager.go b/internal/comms/manager.go
 +index 5f227f8..f584d92 100644
@@ -3266,10 +3431,28 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	}
 ++}
 +diff --git a/internal/openmanet/openmanet.go b/internal/openmanet/openmanet.go
-+index 8f8c839..4755779 100644
++index 8f8c839..f2325a8 100644
 +--- a/internal/openmanet/openmanet.go
 ++++ b/internal/openmanet/openmanet.go
-+@@ -65,8 +65,15 @@ func Start(staticFS fs.FS) {
++@@ -17,6 +17,7 @@ import (
++ 	batmanadv "github.com/openmanet/openmanetd/internal/batman-adv"
++ 	"github.com/openmanet/openmanetd/internal/blos"
++ 	"github.com/openmanet/openmanetd/internal/comms"
+++	"github.com/openmanet/openmanetd/internal/comms/control"
++ 	"github.com/openmanet/openmanetd/internal/comms/control/alsa"
++ 	"github.com/openmanet/openmanetd/internal/config"
++ 	"github.com/openmanet/openmanetd/internal/database"
++@@ -53,7 +54,8 @@ func Start(staticFS fs.FS) {
++ 
++ 	// Create Comms manager (always, so the API handler can use it even if comms is currently disabled)
++ 	mixerVol := &alsa.Volume{
++-		Log: logger.GetLogger("alsa-mixer"),
+++		Log:        logger.GetLogger("alsa-mixer"),
+++		DetectCard: control.MixerCardDetector(cfg.GetCommsControlSource), // Batman #343 P5
++ 		Names: alsa.NamesFromOverrides(
++ 			cfg.GetCommsAudioSpeakerControl(),
++ 			cfg.GetCommsAudioMicControl(),
++@@ -65,8 +67,15 @@ func Start(staticFS fs.FS) {
 + 	if board.CommsSupported() && cfg.GetCommsEnable() {
 + 		if err := commsManager.Enable(); err != nil {
 + 			log.Error().Err(err).Msg("Failed to enable comms module")
