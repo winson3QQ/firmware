@@ -9,7 +9,7 @@ on bat0. Not sent upstream (D20).
 Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmission ended
 --- /dev/null
 +++ b/feeds/openmanet/openmanetd/patches/901-batman-343-comms.patch
-@@ -0,0 +1,2404 @@
+@@ -0,0 +1,3167 @@
 +Batman #343 mesh PTT (design review: Batman-P#38; winson3QQ/Batman#343): openmanetd comms patches P1-P7.
 +P1 transmit limit (comms.maxTxSeconds, default 120; warning at max-10 s; a release is needed after the limit and
 +   after a restart), P2 the first talker keeps the floor for 400 ms, P3 a supervisor loop (back-off, reasons, panics
@@ -218,12 +218,350 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++
 ++	waitFor(t, "a panic counted", 2*time.Second, func() bool { return m.Status().Panics >= 1 })
 ++}
++diff --git a/internal/comms/batman343_review_test.go b/internal/comms/batman343_review_test.go
++new file mode 100644
++index 0000000..1258e5d
++--- /dev/null
+++++ b/internal/comms/batman343_review_test.go
++@@ -0,0 +1,332 @@
+++package comms
+++
+++// Batman #343, firmware#53 review fixes (code review MAJOR 2, 5, 6; MINOR 7-12; NIT 13, 14; security notes on P4).
+++// Each test turns red when its fix is reverted (the flip list in the PR body is the negative control).
+++
+++import (
+++	"bytes"
+++	"context"
+++	"errors"
+++	"os"
+++	"path/filepath"
+++	"strings"
+++	"sync"
+++	"sync/atomic"
+++	"testing"
+++	"time"
+++
+++	"github.com/rs/zerolog"
+++
+++	"github.com/openmanet/openmanetd/internal/comms/control"
+++)
+++
+++func readStatusKey(path, key string) string {
+++	b, err := os.ReadFile(path)
+++	if err != nil {
+++		return ""
+++	}
+++
+++	for _, l := range strings.Split(string(b), "\n") {
+++		if k, v, ok := strings.Cut(l, "="); ok && k == key {
+++			return v
+++		}
+++	}
+++
+++	return ""
+++}
+++
+++// writerCtx is the process context for the status writer; the cleanup ends the writer and waits for it before the
+++// temp directory is removed (cleanups run last-registered first).
+++func writerCtx(t *testing.T, m *CommsManager) context.Context {
+++	t.Helper()
+++
+++	ctx, cancel := context.WithCancel(context.Background())
+++	t.Cleanup(func() {
+++		m.Disable()
+++		cancel()
+++
+++		if m.writerDone != nil {
+++			<-m.writerDone
+++		}
+++	})
+++
+++	return ctx
+++}
+++
+++func upUntilDone(ctx context.Context) error {
+++	reportUp(ctx)
+++	<-ctx.Done()
+++
+++	return nil
+++}
+++
+++// P4 (OW-3; review MAJOR 2, MINOR 8): one status writer for the whole process. A node that starts with comms off
+++// writes "disabled"; after Enable the file shows waiting then up; after Disable it shows "disabled" and keeps its
+++// heartbeat (mtime moves), so a reader can tell a live disabled daemon from a dead one. Never two writers.
+++func TestBatman343_StatusOneWriterAndDisabledHeartbeat(t *testing.T) {
+++	path := filepath.Join(t.TempDir(), "comms-status")
+++
+++	release := make(chan struct{})
+++	m := supManager(func(ctx context.Context) error {
+++		select {
+++		case <-release:
+++		case <-ctx.Done():
+++			return nil
+++		}
+++
+++		return upUntilDone(ctx)
+++	})
+++	m.statusPath = path
+++	m.statusEvery = 20 * time.Millisecond
+++
+++	ctx := writerCtx(t, m)
+++
+++	m.WriteInitialStatus(ctx, true, false, nil)
+++	waitFor(t, "file says disabled at start-up", time.Second, func() bool { return readStatusKey(path, "state") == "disabled" })
+++
+++	if err := m.Enable(); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	waitFor(t, "file says waiting before the first round is up", time.Second, func() bool {
+++		return readStatusKey(path, "state") == "waiting"
+++	})
+++	close(release)
+++	waitFor(t, "file says up", time.Second, func() bool { return readStatusKey(path, "state") == "up" })
+++
+++	m.Disable()
+++	waitFor(t, "file says disabled after Disable", time.Second, func() bool { return readStatusKey(path, "state") == "disabled" })
+++
+++	fi1, err := os.Stat(path)
+++	if err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	waitFor(t, "the heartbeat goes on after Disable", time.Second, func() bool {
+++		fi2, err := os.Stat(path)
+++
+++		return err == nil && fi2.ModTime().After(fi1.ModTime())
+++	})
+++
+++	if n := m.writers.Load(); n != 1 {
+++		t.Errorf("%d status writers ran, want exactly 1", n)
+++	}
+++}
+++
+++// P4 (review MAJOR 2): comms on at start-up (Enable succeeds, WriteInitialStatus is never called) still gets the one
+++// writer, and Enable shows "waiting" at once.
+++func TestBatman343_StatusWriterWhenEnabledAtStart(t *testing.T) {
+++	path := filepath.Join(t.TempDir(), "comms-status")
+++
+++	m := supManager(func(ctx context.Context) error { <-ctx.Done(); return nil })
+++	m.statusPath = path
+++	m.statusEvery = 20 * time.Millisecond
+++
+++	ctx := writerCtx(t, m)
+++
+++	if err := m.Enable(); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	if s := m.Status().State; s != "waiting" {
+++		t.Errorf("state right after Enable = %q, want waiting", s)
+++	}
+++
+++	m.StartStatusWriter(ctx)
+++	m.StartStatusWriter(ctx) // idempotent
+++	waitFor(t, "file says waiting", time.Second, func() bool { return readStatusKey(path, "state") == "waiting" })
+++
+++	time.Sleep(60 * time.Millisecond)
+++
+++	if n := m.writers.Load(); n != 1 {
+++		t.Errorf("%d status writers ran, want exactly 1", n)
+++	}
+++}
+++
+++// syncBuf is a goroutine-safe log sink.
+++type syncBuf struct {
+++	mu sync.Mutex
+++	b  bytes.Buffer
+++}
+++
+++func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+++func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+++
+++// P4 (review MINOR 10): a status file that cannot be written is logged once (Warn), not silently, and not every 5 s.
+++func TestBatman343_StatusWriteFailureLoggedOnce(t *testing.T) {
+++	dir := t.TempDir()
+++	blocker := filepath.Join(dir, "file")
+++
+++	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	var logs syncBuf
+++
+++	m := supManager(func(ctx context.Context) error { <-ctx.Done(); return nil })
+++	m.logger = zerolog.New(&logs)
+++	m.statusPath = filepath.Join(blocker, "sub", "comms-status") // its directory cannot be created
+++	m.statusEvery = 10 * time.Millisecond
+++
+++	ctx := writerCtx(t, m)
+++
+++	m.WriteInitialStatus(ctx, true, false, nil)
+++	time.Sleep(100 * time.Millisecond)
+++
+++	if n := strings.Count(logs.String(), "status file write failed"); n != 1 {
+++		t.Errorf("write failure logged %d times in ~10 attempts, want 1; log: %s", n, logs.String())
+++	}
+++}
+++
+++// P3 (review MINOR 7): the "first time this reason" Warn comes back after a round was up; it is the manager's, not
+++// a package global.
+++func TestBatman343_ReasonLogResetsAfterUp(t *testing.T) {
+++	var logs syncBuf
+++
+++	var calls atomic.Int32
+++
+++	m := supManager(func(ctx context.Context) error {
+++		switch calls.Add(1) {
+++		case 1, 2:
+++			return newWaitErr("no_ipv4", errors.New("no address"))
+++		case 3:
+++			reportUp(ctx)
+++
+++			return newWaitErr("no_ipv4", errors.New("address gone"))
+++		default:
+++			<-ctx.Done()
+++
+++			return nil
+++		}
+++	})
+++	m.logger = zerolog.New(&logs)
+++
+++	if err := m.Enable(); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	defer m.Disable()
+++
+++	waitFor(t, "four rounds", 2*time.Second, func() bool { return calls.Load() >= 4 })
+++
+++	if n := strings.Count(logs.String(), `"level":"warn"`); n != 2 {
+++		t.Errorf("no_ipv4 logged at warn %d times, want 2 (first time, and again after a round was up); log: %s", n, logs.String())
+++	}
+++}
+++
+++// P3 (review MAJOR 5, NIT 13): the address watch ends the round when the interface was re-created with a new index
+++// (the multicast membership went with the old one) even though the same address is back, and names a missing
+++// interface no_iface, a missing address no_ipv4.
+++func TestBatman343_WatchAddressIndexAndReason(t *testing.T) {
+++	for _, c := range []struct {
+++		name  string
+++		after func() (int, []string, error)
+++		want  string
+++	}{
+++		{"re-created, same address", func() (int, []string, error) { return 8, []string{"10.41.0.1"}, nil }, "no_iface"},
+++		{"interface gone", func() (int, []string, error) { return 0, nil, errors.New("no such network interface") }, "no_iface"},
+++		{"address gone", func() (int, []string, error) { return 7, []string{"10.41.0.2"}, nil }, "no_ipv4"},
+++	} {
+++		t.Run(c.name, func(t *testing.T) {
+++			var n atomic.Int32
+++
+++			cfg := &CommsConfig{Log: zerolog.Nop(), Iface: "br-ahwlan", addrEvery: 5 * time.Millisecond}
+++			cfg.ifaceCheck = func(string) (int, []string, error) {
+++				if n.Add(1) <= 2 {
+++					return 7, []string{"10.41.0.1"}, nil
+++				}
+++
+++				return c.after()
+++			}
+++
+++			rt := &CommsRuntime{}
+++			ip := "10.41.0.1"
+++			rt.LocalIP.Store(&ip)
+++
+++			ctx, stop := context.WithCancel(context.Background())
+++			defer stop()
+++
+++			reason := cfg.watchAddress(ctx, rt, stop)
+++
+++			select {
+++			case <-ctx.Done():
+++			case <-time.After(time.Second):
+++				t.Fatal("the round was not ended")
+++			}
+++
+++			if got := reason.Load(); got == nil || *got != c.want {
+++				t.Errorf("reason = %v, want %s", got, c.want)
+++			}
+++		})
+++	}
+++}
+++
+++// P3 (review MAJOR 5): an unchanged interface keeps the round.
+++func TestBatman343_WatchAddressSteady(t *testing.T) {
+++	cfg := &CommsConfig{Log: zerolog.Nop(), Iface: "br-ahwlan", addrEvery: 5 * time.Millisecond}
+++	cfg.ifaceCheck = func(string) (int, []string, error) { return 7, []string{"10.41.0.1"}, nil }
+++
+++	rt := &CommsRuntime{}
+++	ip := "10.41.0.1"
+++	rt.LocalIP.Store(&ip)
+++
+++	ctx, stop := context.WithCancel(context.Background())
+++	defer stop()
+++
+++	_ = cfg.watchAddress(ctx, rt, stop)
+++	time.Sleep(60 * time.Millisecond)
+++
+++	if ctx.Err() != nil {
+++		t.Error("a steady interface ended the round")
+++	}
+++}
+++
+++// P7 (review MAJOR 6): a talkgroup this node only monitors (receive, no send) is not a collision.
+++func TestBatman343_NoCollisionOnMonitorOnlyPort(t *testing.T) {
+++	cfg := &CommsConfig{Log: zerolog.Nop(), Loopback: true}
+++	rt, pc := feed(t, cfg, func(rt *CommsRuntime, pc *PortChannel) {
+++		rt.Broadcasting.Store(true)
+++		pc.SendEnabled.Store(false)
+++	}, mockPacket{data: rtpRaw(t, 111, 0xB, 1, 40), src: talkerB})
+++
+++	if got := rt.Collisions.Load(); got != 0 {
+++		t.Errorf("Collisions = %d on a monitor-only port, want 0", got)
+++	}
+++
+++	for len(pc.PlaybackBuffer) > 0 {
+++		if f := <-pc.PlaybackBuffer; len(f) == 2 && f[0] == 5 {
+++			t.Error("collision tone on a monitor-only port")
+++		}
+++	}
+++}
+++
+++// P1 (review MINOR 11): the warning comes at max-10 units and the end at max units, not earlier.
+++func TestBatman343_TxLimitTiming(t *testing.T) {
+++	const u = 20 * time.Millisecond
+++
+++	stream := &atomicStream{}
+++	rt := newCapRuntime(stream)
+++	cfg := &CommsConfig{Log: zerolog.Nop(), PttStartDelayMs: -1, MaxTxSeconds: 15, MaxTxSet: true, txUnit: u}
+++	src := &initialSource{ch: make(chan control.PTTEvent, 4), known: true}
+++	stop := runFor(cfg, rt, src)
+++
+++	defer stop()
+++
+++	src.ch <- control.PTTDown
+++	waitFor(t, "transmission starts", time.Second, func() bool { return int(stream.en.Load()) == 1 })
+++	t0 := time.Now()
+++
+++	waitFor(t, "the warning beep", 2*time.Second, func() bool { return beepQueued(rt, rt.BeepBufferWarn) })
+++	warnAt := time.Since(t0)
+++
+++	waitFor(t, "the limit ends the transmission", 2*time.Second, func() bool { return int(stream.dis.Load()) == 1 })
+++	endAt := time.Since(t0)
+++
+++	if warnAt < 4*u || warnAt > 5*u+150*time.Millisecond {
+++		t.Errorf("warning at %v, want about %v (max-10 units)", warnAt, 5*u)
+++	}
+++
+++	if endAt < 14*u || endAt > 15*u+150*time.Millisecond {
+++		t.Errorf("end at %v, want about %v (max units)", endAt, 15*u)
+++	}
+++}
 +diff --git a/internal/comms/batman343_rx.go b/internal/comms/batman343_rx.go
 +new file mode 100644
-+index 0000000..d0fa83b
++index 0000000..f050d49
 +--- /dev/null
 ++++ b/internal/comms/batman343_rx.go
-+@@ -0,0 +1,77 @@
++@@ -0,0 +1,78 @@
 ++package comms
 ++
 ++// Batman #343 (design review: Batman-P#38) receive-side patches:
@@ -267,7 +605,8 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		return false
 ++	}
 ++
-++	if rt.Broadcasting.Load() && rt.collidedThisTx.CompareAndSwap(false, true) {
+++	// only a talkgroup this node talks on collides; one it only monitors does not (firmware#53 review)
+++	if pc.SendEnabled.Load() && rt.Broadcasting.Load() && rt.collidedThisTx.CompareAndSwap(false, true) {
 ++		rt.Collisions.Add(1)
 ++
 ++		if len(rt.BeepBufferCollision) > 0 && pc.PlaybackBuffer != nil {
@@ -297,7 +636,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++
 ++	s := src.String()
 ++	rt.rxLastSrc.Store(&s)
-++	rt.rxLastAt.Store(uptimeSeconds())
+++	rt.rxLastAt.Store(uptimeNow())
 ++
 ++	return true
 ++}
@@ -486,10 +825,10 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++}
 +diff --git a/internal/comms/batman343_sup.go b/internal/comms/batman343_sup.go
 +new file mode 100644
-+index 0000000..bb82b66
++index 0000000..59e8409
 +--- /dev/null
 ++++ b/internal/comms/batman343_sup.go
-+@@ -0,0 +1,519 @@
++@@ -0,0 +1,627 @@
 ++package comms
 ++
 ++// Batman #343 (design review: Batman-P#38) patches P3 (supervisor) and P4 (status file).
@@ -500,7 +839,9 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++// process; the fifth panic within panicWindow switches to backoff_panic with panicBackoff between rounds until a
 ++// round stays up for stableAfter. The supervisor never stops for good. Its state is in atomics: IsRunning and
 ++// Status never take m.mu, so a Disable holding m.mu while it waits for done cannot deadlock against them.
-++// P4: the status file (root, 0644, key=value lines, temp file + rename) is rewritten every 5 s in every state.
+++// P4: the status file (root, 0644, key=value lines, temp file + rename) is rewritten every 5 s in every state, by one
+++// writer for the whole process (StartStatusWriter; the manager owns it, the supervisor and Enable / Disable only set
+++// the state and nudge it). A failed write is logged once, at the change from ok to failing.
 ++
 ++import (
 ++	"context"
@@ -510,6 +851,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	"os"
 ++	"strconv"
 ++	"strings"
+++	"sync"
 ++	"sync/atomic"
 ++	"time"
 ++
@@ -645,29 +987,39 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	}
 ++}
 ++
+++type supPair struct{ state, reason string }
+++
 ++type supState struct {
-++	st     atomic.Pointer[string]
-++	reason atomic.Pointer[string]
+++	cur    atomic.Pointer[supPair] // state and reason together: a reader never sees a new state with an old reason
 ++	since  atomic.Int64
 ++	panics atomic.Int64
 ++	round  atomic.Pointer[supRound]
 ++}
 ++
 ++func (s *supState) set(state, reason string) {
-++	if old := s.st.Load(); old == nil || *old != state {
+++	if old := s.cur.Load(); old == nil || old.state != state {
 ++		s.since.Store(uptimeSeconds())
 ++	}
 ++
-++	s.st.Store(&state)
-++	s.reason.Store(&reason)
+++	s.cur.Store(&supPair{state: state, reason: reason})
 ++}
 ++
 ++func (s *supState) state() string {
-++	if p := s.st.Load(); p != nil {
-++		return *p
+++	if p := s.cur.Load(); p != nil {
+++		return p.state
 ++	}
 ++
 ++	return ""
+++}
+++
+++// setState records the state and asks the status writer to write now.
+++func (m *CommsManager) setState(state, reason string) {
+++	m.sup.set(state, reason)
+++
+++	select {
+++	case m.statusKick() <- struct{}{}:
+++	default:
+++	}
 ++}
 ++
 ++// CommsStatus is what the status file carries.
@@ -686,9 +1038,9 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++
 ++// Status is the supervisor's view with the live round's counters.
 ++func (m *CommsManager) Status() CommsStatus {
-++	s := CommsStatus{State: m.sup.state(), Reason: "none", Since: m.sup.since.Load(), Panics: m.sup.panics.Load()}
-++	if p := m.sup.reason.Load(); p != nil {
-++		s.Reason = *p
+++	s := CommsStatus{Reason: "none", Since: m.sup.since.Load(), Panics: m.sup.panics.Load()}
+++	if p := m.sup.cur.Load(); p != nil {
+++		s.State, s.Reason = p.state, p.reason
 ++	}
 ++
 ++	if r := m.sup.round.Load(); r != nil && s.State == "up" {
@@ -717,15 +1069,15 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	backoff := m.backoffBase
 ++	var panicTimes []time.Time
 ++
-++	stopStatus := m.startStatusWriter(ctx)
-++	defer stopStatus()
-++
 ++	for first := true; ctx.Err() == nil; first = false {
 ++		if !first {
 ++			cc = m.buildFn()
 ++		}
 ++
-++		round := &supRound{onUp: func() { m.sup.set("up", "none") }}
+++		round := &supRound{onUp: func() {
+++			m.lastReason.Store(nil) // after a round was up, the next failure is news again (Warn)
+++			m.setState("up", "none")
+++		}}
 ++		m.sup.round.Store(round)
 ++		rctx, cancel := context.WithCancel(context.WithValue(ctx, supCtxKey{}, round))
 ++		round.cancel = cancel
@@ -760,10 +1112,10 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++			reason = "panic"
 ++
 ++			if len(panicTimes) >= panicsToLongWait {
-++				m.sup.set("backoff_panic", reason)
+++				m.setState("backoff_panic", reason)
 ++				wait = m.panicBackoff
 ++			} else {
-++				m.sup.set("waiting", reason)
+++				m.setState("waiting", reason)
 ++			}
 ++		} else {
 ++			if err == nil {
@@ -771,7 +1123,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++			}
 ++
 ++			reason = reasonOf(err)
-++			m.sup.set("waiting", reason)
+++			m.setState("waiting", reason)
 ++		}
 ++
 ++		m.logRound(reason, err)
@@ -802,46 +1154,79 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	return m.startFn(cc)(ctx), false
 ++}
 ++
-++var lastLoggedReason atomic.Pointer[string]
-++
-++// logRound: the first round with a reason is a Warn, the same reason again only Debug (no log flood).
+++// logRound: the first round with a reason is a Warn, the same reason again only Debug (no log flood). A round that
+++// was up clears it (onUp).
 ++func (m *CommsManager) logRound(reason string, err error) {
-++	if p := lastLoggedReason.Load(); p != nil && *p == reason {
+++	if p := m.lastReason.Load(); p != nil && *p == reason {
 ++		m.logger.Debug().Err(err).Str("reason", reason).Msg("comms: round ended; retrying")
 ++
 ++		return
 ++	}
 ++
-++	lastLoggedReason.Store(&reason)
+++	m.lastReason.Store(&reason)
 ++	m.logger.Warn().Err(err).Str("reason", reason).Msg("comms: round ended; retrying with back-off")
 ++}
 ++
-++func (m *CommsManager) startStatusWriter(ctx context.Context) func() {
+++func (m *CommsManager) statusKick() chan struct{} {
+++	m.kickOnce.Do(func() { m.kick = make(chan struct{}, 1) })
+++
+++	return m.kick
+++}
+++
+++// StartStatusWriter starts the one status writer of this process (P4). Idempotent; it runs until ctx ends. It writes
+++// at once, every statusEvery, and whenever the state changes (setState).
+++func (m *CommsManager) StartStatusWriter(ctx context.Context) {
 ++	if m.statusPath == "" {
-++		return func() {}
+++		return
 ++	}
 ++
-++	wctx, cancel := context.WithCancel(ctx)
-++	done := make(chan struct{})
-++
-++	go func() {
-++		defer close(done)
-++
-++		t := time.NewTicker(statusEvery)
-++		defer t.Stop()
-++
-++		for {
-++			_ = writeCommsStatus(m.statusPath, m.Status())
-++
-++			select {
-++			case <-wctx.Done():
-++				return
-++			case <-t.C:
-++			}
+++	m.writerOnce.Do(func() {
+++		every := m.statusEvery
+++		if every <= 0 {
+++			every = statusEvery
 ++		}
-++	}()
 ++
-++	return func() { cancel(); <-done; _ = writeCommsStatus(m.statusPath, m.Status()) }
+++		kick := m.statusKick()
+++		m.writerDone = make(chan struct{})
+++
+++		go func() {
+++			defer close(m.writerDone)
+++			defer func() {
+++				if r := recover(); r != nil {
+++					m.logger.Error().Interface("panic", r).Msg("comms: status writer panicked; the status file is no longer updated")
+++				}
+++			}()
+++
+++			m.writers.Add(1)
+++
+++			t := time.NewTicker(every)
+++			defer t.Stop()
+++
+++			failing := false
+++
+++			for {
+++				err := writeCommsStatus(m.statusPath, m.Status())
+++
+++				switch {
+++				case err != nil && !failing:
+++					failing = true
+++
+++					m.logger.Warn().Err(err).Str("path", m.statusPath).Msg("comms: status file write failed; readers see it as stale")
+++				case err == nil && failing:
+++					failing = false
+++
+++					m.logger.Info().Str("path", m.statusPath).Msg("comms: status file written again")
+++				}
+++
+++				select {
+++				case <-ctx.Done():
+++					return
+++				case <-t.C:
+++				case <-kick:
+++				}
+++			}
+++		}()
+++	})
 ++}
 ++
 ++// defaultTimings fills the production timings when a manager was built without NewCommsManager (tests).
@@ -871,21 +1256,19 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	}
 ++}
 ++
-++// WriteInitialStatus records the state for a node that does not run comms (called once at start-up), and keeps
-++// the heartbeat going so the reader can tell a live "disabled" from a dead file.
+++// WriteInitialStatus records the state for a node that does not run comms (called once at start-up) and starts the
+++// one status writer, whose heartbeat lets the reader tell a live "disabled" from a dead file.
 ++func (m *CommsManager) WriteInitialStatus(ctx context.Context, supported, enabled bool, verr error) {
-++	st := initialState(supported, enabled, verr)
-++	if st == "waiting" {
-++		return // Enable runs the supervisor, which writes its own status
+++	if st := initialState(supported, enabled, verr); st != "waiting" {
+++		reason := "none"
+++		if st == "invalid" {
+++			reason = "config"
+++		}
+++
+++		m.setState(st, reason)
 ++	}
 ++
-++	reason := "none"
-++	if st == "invalid" {
-++		reason = "config"
-++	}
-++
-++	m.sup.set(st, reason)
-++	m.startStatusWriter(ctx)
+++	m.StartStatusWriter(ctx)
 ++}
 ++
 ++func writeCommsStatus(path string, s CommsStatus) error {
@@ -941,6 +1324,20 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	return "."
 ++}
 ++
+++// uptimeNow is uptimeSeconds without a file read: /proc/uptime once, then the monotonic clock (the receive path
+++// calls it for every packet).
+++func uptimeNow() int64 {
+++	uptimeBaseOnce.Do(func() { uptimeBase, uptimeBaseAt = uptimeSeconds(), time.Now() })
+++
+++	return uptimeBase + int64(time.Since(uptimeBaseAt)/time.Second)
+++}
+++
+++var (
+++	uptimeBaseOnce sync.Once
+++	uptimeBase     int64
+++	uptimeBaseAt   time.Time
+++)
+++
 ++func uptimeSeconds() int64 {
 ++	b, err := os.ReadFile("/proc/uptime")
 ++	if err != nil {
@@ -957,13 +1354,42 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	return int64(v)
 ++}
 ++
-++// watchAddress ends the round (stop) when the address comms bound to is no longer on its interface (checked every
-++// 5 s, as long as the round runs). The returned flag says that is why the round ended.
-++func (cfg *CommsConfig) watchAddress(ctx context.Context, rt *CommsRuntime, stop context.CancelFunc) *atomic.Bool {
-++	var lost atomic.Bool
+++// watchAddress ends the round (stop) when the interface comms bound to is gone or was re-created (a new ifindex: the
+++// multicast membership went with the old one, even if the same address is back), or the bound address left it.
+++// Checked every addrEvery (5 s) while the round runs. The returned reason (no_iface / no_ipv4) says why it ended.
+++func (cfg *CommsConfig) watchAddress(ctx context.Context, rt *CommsRuntime, stop context.CancelFunc) *atomic.Pointer[string] {
+++	var why atomic.Pointer[string]
+++
+++	check := cfg.ifaceCheck
+++	if check == nil {
+++		check = ifaceIndexAddrs
+++	}
+++
+++	every := cfg.addrEvery
+++	if every <= 0 {
+++		every = addrWatchEvery
+++	}
+++
+++	end := func(reason, msg string) {
+++		why.Store(&reason)
+++		cfg.Log.Warn().Str("iface", cfg.Iface).Str("reason", reason).Msg(msg)
+++		stop()
+++	}
+++
+++	baseIdx := 0
+++	if idx, _, err := check(cfg.Iface); err == nil {
+++		baseIdx = idx
+++	}
 ++
 ++	go func() {
-++		t := time.NewTicker(addrWatchEvery)
+++		defer func() {
+++			if r := recover(); r != nil {
+++				cfg.Log.Error().Interface("panic", r).Msg("comms: address watch panicked; ending this round")
+++				stop()
+++			}
+++		}()
+++
+++		t := time.NewTicker(every)
 ++		defer t.Stop()
 ++
 ++		for {
@@ -976,10 +1402,19 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++					continue
 ++				}
 ++
-++				if !ifaceHasAddr(cfg.Iface, *p) {
-++					cfg.Log.Warn().Str("iface", cfg.Iface).Str("addr", *p).Msg("comms: bound address gone; ending this round")
-++					lost.Store(true)
-++					stop()
+++				idx, addrs, err := check(cfg.Iface)
+++
+++				switch {
+++				case err != nil:
+++					end("no_iface", "comms: interface gone; ending this round")
+++
+++					return
+++				case baseIdx != 0 && idx != baseIdx:
+++					end("no_iface", "comms: interface re-created (new index); ending this round")
+++
+++					return
+++				case !containsStr(addrs, *p):
+++					end("no_ipv4", "comms: bound address gone; ending this round")
 ++
 ++					return
 ++				}
@@ -987,27 +1422,39 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		}
 ++	}()
 ++
-++	return &lost
+++	return &why
 ++}
 ++
-++func ifaceHasAddr(name, addr string) bool {
-++	ifc, err := net.InterfaceByName(name)
-++	if err != nil {
-++		return false
-++	}
-++
-++	as, err := ifc.Addrs()
-++	if err != nil {
-++		return false
-++	}
-++
-++	for _, a := range as {
-++		if n, ok := a.(*net.IPNet); ok && n.IP.String() == addr {
+++func containsStr(xs []string, v string) bool {
+++	for _, x := range xs {
+++		if x == v {
 ++			return true
 ++		}
 ++	}
 ++
 ++	return false
+++}
+++
+++func ifaceIndexAddrs(name string) (int, []string, error) {
+++	ifc, err := net.InterfaceByName(name)
+++	if err != nil {
+++		return 0, nil, err
+++	}
+++
+++	as, err := ifc.Addrs()
+++	if err != nil {
+++		return 0, nil, err
+++	}
+++
+++	var out []string
+++
+++	for _, a := range as {
+++		if n, ok := a.(*net.IPNet); ok {
+++			out = append(out, n.IP.String())
+++		}
+++	}
+++
+++	return ifc.Index, out, nil
 ++}
 +diff --git a/internal/comms/batman343_sup_test.go b/internal/comms/batman343_sup_test.go
 +new file mode 100644
@@ -1219,10 +1666,10 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++}
 +diff --git a/internal/comms/batman343_tx.go b/internal/comms/batman343_tx.go
 +new file mode 100644
-+index 0000000..d35ab42
++index 0000000..6b0f534
 +--- /dev/null
 ++++ b/internal/comms/batman343_tx.go
-+@@ -0,0 +1,190 @@
++@@ -0,0 +1,181 @@
 ++package comms
 ++
 ++// Batman #343 (design review: Batman-P#38) patch P1, the transmit limit (D6):
@@ -1378,16 +1825,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	l.rt.TotTrips.Add(1)
 ++
 ++	if len(l.rt.BeepBufferTimeout) > 0 {
-++		for _, pc := range l.rt.Ports {
-++			if pc.PlaybackBuffer != nil {
-++				select {
-++				case pc.PlaybackBuffer <- l.rt.BeepBufferTimeout:
-++				default:
-++				}
-++
-++				break
-++			}
-++		}
+++		l.cfg.queueBeep(l.rt, l.rt.BeepBufferTimeout) // the port that plays, like the stop tone (firmware#53 review)
 ++	}
 ++}
 ++
@@ -1624,7 +2062,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	}
 ++}
 +diff --git a/internal/comms/config.go b/internal/comms/config.go
-+index 56a3699..36b5ca3 100644
++index 56a3699..ee7457f 100644
 +--- a/internal/comms/config.go
 ++++ b/internal/comms/config.go
 +@@ -48,6 +48,17 @@ type CommsRuntime struct { //nolint:govet // fieldalignment: mu must sit directl
@@ -1645,7 +2083,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	// PlaybackOutputLatency is the actual output latency the backend
 + 	// granted when the per-port playback streams were opened. The TX
 + 	// path uses it in beginTransmission to delay SetTxEnabled(true)
-+@@ -102,6 +113,12 @@ func (rt *CommsRuntime) SetBroadcast(bs BroadcastCapture) {
++@@ -102,6 +113,15 @@ func (rt *CommsRuntime) SetBroadcast(bs BroadcastCapture) {
 + // owned by *Service (returned by Start via SetDefault) so the static
 + // config and the per-startup runtime have distinct lifetimes.
 + type CommsConfig struct {
@@ -1654,10 +2092,162 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	MaxTxSeconds int
 ++	MaxTxSet     bool
 ++	txUnit       time.Duration
+++	// Batman #343 P3: the address watch (zero values = net.InterfaceByName, every 5 s; tests replace them)
+++	ifaceCheck func(name string) (index int, addrs []string, err error)
+++	addrEvery  time.Duration
 ++
 + 	Log        zerolog.Logger
 + 	AuxHandler control.AuxEventHandler
 + 	Interrupt  chan os.Signal
++diff --git a/internal/comms/control/batman343_review_test.go b/internal/comms/control/batman343_review_test.go
++new file mode 100644
++index 0000000..3033cd4
++--- /dev/null
+++++ b/internal/comms/control/batman343_review_test.go
++@@ -0,0 +1,143 @@
+++package control
+++
+++// Batman #343, firmware#53 review fixes on the OpenVLM source:
+++//   - P5 (code MAJOR 4, security LOW 2): the HID device opened for PTT is the selected strapped device itself (its
+++//     hidraw path), never "the first 0D8C:0012 with this serial" — an OpenVLM without a USB serial used to open
+++//     whichever CM108 came first; and Events refuses a selection whose sound card is not the one Start chose.
+++//   - P1 (code MAJOR 3): the PTT line is read (HIDIOCGINPUT) right after the open and sent as the first event, so the
+++//     first press after a (re)start is not lost when the CM108 only reports on a change.
+++//   - MINOR 12: Events' fail-closed branches (no strapped device, a failed scan).
+++// Each test turns red when its fix is reverted (the flip list in the PR body is the negative control).
+++
+++import (
+++	"context"
+++	"errors"
+++	"testing"
+++	"time"
+++
+++	"github.com/rs/zerolog"
+++
+++	"github.com/openmanet/openmanetd/internal/comms/device"
+++)
+++
+++var (
+++	plainCM108 = device.CM108Descriptor{HIDPath: "/dev/hidraw0", ALSACardIdx: 1}
+++	vlmNoSer   = device.CM108Descriptor{HIDPath: "/dev/hidraw1", ALSACardIdx: 2, IsOpenVLM: true}
+++)
+++
+++type reviewSrc struct {
+++	s            *OpenVLMSource
+++	dev          *mockHIDDevice
+++	openedPath   string
+++	serialOpened bool
+++}
+++
+++func newReviewSrc(descs []device.CM108Descriptor, dErr error, card string, line []byte) *reviewSrc {
+++	r := &reviewSrc{dev: newMockHIDDevice()}
+++	r.s = &OpenVLMSource{
+++		log:   zerolog.Nop(),
+++		auxCh: make(chan AuxEvent, openvlmAuxBufSize),
+++		opener: func(_, _ uint16, _ string) (HIDDevice, error) {
+++			r.serialOpened = true
+++
+++			return r.dev, nil
+++		},
+++		pathOpener: func(p string) (HIDDevice, error) {
+++			r.openedPath = p
+++
+++			return r.dev, nil
+++		},
+++		initRead: func(string) ([]byte, error) {
+++			if line == nil {
+++				return nil, errors.New("no report")
+++			}
+++
+++			return line, nil
+++		},
+++		alsaCard: func() string { return card },
+++		discover: func() ([]device.CM108Descriptor, error) { return descs, dErr },
+++	}
+++
+++	return r
+++}
+++
+++func firstEvent(t *testing.T, ch <-chan PTTEvent) (PTTEvent, bool) {
+++	t.Helper()
+++
+++	select {
+++	case ev, ok := <-ch:
+++		return ev, ok
+++	case <-time.After(time.Second):
+++		t.Fatal("no event and the channel did not close")
+++	}
+++
+++	return 0, false
+++}
+++
+++func TestBatman343_OpensTheSelectedDeviceByPath(t *testing.T) {
+++	r := newReviewSrc([]device.CM108Descriptor{plainCM108, vlmNoSer}, nil, "2", makeOpenVLMReport(false))
+++
+++	ctx, cancel := context.WithCancel(context.Background())
+++	defer cancel()
+++
+++	ch := r.s.Events(ctx)
+++	_, _ = firstEvent(t, ch)
+++
+++	if r.openedPath != "/dev/hidraw1" {
+++		t.Errorf("opened %q, want the strapped device's own path /dev/hidraw1", r.openedPath)
+++	}
+++
+++	if r.serialOpened {
+++		t.Error("opened by VID/PID/serial: with no serial that is whichever CM108 comes first")
+++	}
+++}
+++
+++func TestBatman343_FirstEventIsTheLineReadAtOpen(t *testing.T) {
+++	for _, c := range []struct {
+++		high bool
+++		want PTTEvent
+++	}{{false, PTTUp}, {true, PTTDown}} {
+++		r := newReviewSrc([]device.CM108Descriptor{vlmNoSer}, nil, "2", makeOpenVLMReport(c.high))
+++
+++		ctx, cancel := context.WithCancel(context.Background())
+++		ch := r.s.Events(ctx) // the mock device sends no report until something changes
+++
+++		if ev, ok := firstEvent(t, ch); !ok || ev != c.want {
+++			t.Errorf("line high=%v: first event %v (ok %v), want %v without waiting for a change", c.high, ev, ok, c.want)
+++		}
+++
+++		cancel()
+++	}
+++}
+++
+++func TestBatman343_EventsFailClosed(t *testing.T) {
+++	for _, c := range []struct {
+++		name  string
+++		descs []device.CM108Descriptor
+++		dErr  error
+++		card  string
+++	}{
+++		{"no strapped device", []device.CM108Descriptor{plainCM108}, nil, "1"},
+++		{"scan failed", nil, errors.New("sysfs unreadable"), "2"},
+++		{"not the card Start chose", []device.CM108Descriptor{vlmNoSer}, nil, "1"},
+++	} {
+++		t.Run(c.name, func(t *testing.T) {
+++			r := newReviewSrc(c.descs, c.dErr, c.card, makeOpenVLMReport(false))
+++
+++			ctx, cancel := context.WithCancel(context.Background())
+++			defer cancel()
+++
+++			if _, ok := firstEvent(t, r.s.Events(ctx)); ok {
+++				t.Fatal("an event arrived: the source opened a device")
+++			}
+++
+++			if !errors.Is(r.s.Err(), ErrNoOpenVLM) {
+++				t.Errorf("Err = %v, want ErrNoOpenVLM", r.s.Err())
+++			}
+++
+++			if r.openedPath != "" || r.serialOpened {
+++				t.Error("a HID device was opened")
+++			}
+++		})
+++	}
+++}
 +diff --git a/internal/comms/control/batman343_strap.go b/internal/comms/control/batman343_strap.go
 +new file mode 100644
 +index 0000000..465169a
@@ -1807,7 +2397,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	Err() error
 ++}
 +diff --git a/internal/comms/control/openvlm.go b/internal/comms/control/openvlm.go
-+index 2f02f3c..b8ac8ec 100644
++index 2f02f3c..2a03b5d 100644
 +--- a/internal/comms/control/openvlm.go
 ++++ b/internal/comms/control/openvlm.go
 +@@ -2,6 +2,7 @@ package control
@@ -1826,17 +2416,41 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	"time"
 + 
 + 	"github.com/rs/zerolog"
-+@@ -135,8 +137,28 @@ type OpenVLMSource struct {
++@@ -135,8 +137,52 @@ type OpenVLMSource struct {
 + 	log    zerolog.Logger
 + 	opener HIDOpener
 + 	auxCh  chan AuxEvent
 ++	err    atomic.Pointer[error] // Batman #343 P3: why Events' channel closed (ErrSource)
 ++	// Batman #343 P5: the CM108 scan (sysfs in production; a seam for unit tests)
 ++	discover func() ([]device.CM108Descriptor, error)
+++	// Batman #343 P5 / P1 (firmware#53 review): open the selected device by its own hidraw path (nil: the upstream
+++	// VID/PID/serial opener, unit tests only), read its PTT line right after the open (nil: wait for the first
+++	// report), and the sound card Start selected (ALSA_CARD), which the device opened here must own.
+++	pathOpener func(path string) (HIDDevice, error)
+++	initRead   device.HIDInputReader
+++	alsaCard   func() string
 + }
 + 
-++// InitialPTT implements InitialStater (Batman #343 P1): the line is unknown until the first HID report, which
-++// Events always sends (PTTDown or PTTUp) — so a PTT held across a restart is not taken as a new press.
+++// DefaultHIDPathOpener opens one hidraw device by its path (Batman #343 P5), with the same Init / Exit pairing as
+++// DefaultHIDOpener.
+++func DefaultHIDPathOpener(path string) (HIDDevice, error) {
+++	if err := hid.Init(); err != nil {
+++		return nil, fmt.Errorf("hid.Init: %w", err)
+++	}
+++
+++	dev, err := hid.OpenPath(path)
+++	if err != nil {
+++		_ = hid.Exit()
+++
+++		return nil, fmt.Errorf("hid.OpenPath %s: %w", path, err)
+++	}
+++
+++	return &hidDeviceWrapper{inner: dev}, nil
+++}
+++
+++// InitialPTT implements InitialStater (Batman #343 P1): the line is unknown until Events reports it — right after the
+++// open, from a HIDIOCGINPUT read of the line (or, if that read fails, with the first HID report) — so a PTT held
+++// across a restart is not taken as a new press, and the first real press after a restart is not lost.
 ++func (s *OpenVLMSource) InitialPTT() (pressed, known bool) { return false, false }
 ++
 ++func sysfsCM108() ([]device.CM108Descriptor, error) { return device.DiscoverCM108(os.DirFS("/sys")) }
@@ -1855,21 +2469,24 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + const openvlmAuxBufSize = 8
 + 
 + // NewOpenVLMSource constructs an OpenVLMSource backed by the real HIDAPI library.
-+@@ -145,9 +167,10 @@ func NewOpenVLMSource(log zerolog.Logger) EventSource {
++@@ -145,9 +191,13 @@ func NewOpenVLMSource(log zerolog.Logger) EventSource {
 + 		OpenVLMVendorID, OpenVLMProductID)
 + 
 + 	return &OpenVLMSource{
 +-		log:    log,
 +-		opener: DefaultHIDOpener,
 +-		auxCh:  make(chan AuxEvent, openvlmAuxBufSize),
-++		log:      log,
-++		opener:   DefaultHIDOpener,
-++		auxCh:    make(chan AuxEvent, openvlmAuxBufSize),
-++		discover: sysfsCM108,
+++		log:        log,
+++		opener:     DefaultHIDOpener,
+++		auxCh:      make(chan AuxEvent, openvlmAuxBufSize),
+++		discover:   sysfsCM108,
+++		pathOpener: DefaultHIDPathOpener,
+++		initRead:   device.ReadHIDInput,
+++		alsaCard:   func() string { return os.Getenv("ALSA_CARD") },
 + 	}
 + }
 + 
-+@@ -158,6 +181,10 @@ func NewOpenVLMSourceWithOpener(opener HIDOpener, log zerolog.Logger) EventSourc
++@@ -158,6 +208,11 @@ func NewOpenVLMSourceWithOpener(opener HIDOpener, log zerolog.Logger) EventSourc
 + 		log:    log,
 + 		opener: opener,
 + 		auxCh:  make(chan AuxEvent, openvlmAuxBufSize),
@@ -1877,10 +2494,11 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		discover: func() ([]device.CM108Descriptor, error) {
 ++			return []device.CM108Descriptor{{HIDPath: "/dev/hidraw-test", ALSACardIdx: 0, IsOpenVLM: true}}, nil
 ++		},
+++		alsaCard: func() string { return "0" }, // the fake descriptor's card
 + 	}
 + }
 + 
-+@@ -183,11 +210,20 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -183,12 +238,23 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 	go func() {
 + 		defer close(ch)
 + 		defer close(s.auxCh)
@@ -1893,26 +2511,41 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 		preferredSerial := ""
 + 
 +-		if descs, dErr := device.DiscoverCM108(os.DirFS("/sys")); dErr == nil {
+++		var selected device.CM108Descriptor
+++
 ++		if descs, dErr := s.discover(); dErr == nil {
 + 			for i := range descs {
++-				ok, idErr := device.CheckOpenVLMIdentity(descs[i], nil)
 ++				if descs[i].IsOpenVLM {
 ++					continue // already identified (the unit-test seam)
 ++				}
 ++
-+ 				ok, idErr := device.CheckOpenVLMIdentity(descs[i], nil)
+++				ok, idErr := device.CheckOpenVLMIdentity(descs[i], s.initRead)
 + 				if idErr != nil {
 + 					s.log.Debug().Err(idErr).
-+@@ -206,10 +242,24 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++ 						Str("hid_path", descs[i].HIDPath).
++@@ -206,17 +272,53 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 
 + 			preferredSerial = preferredOpenVLMSerial(descs)
 + 
 ++			// Batman #343 P5: never fall back to any CM108 by VID/PID — only the strapped OpenVLM
-++			if _, ok := selectOpenVLM(descs); !ok {
+++			d, ok := selectOpenVLM(descs)
+++			if !ok {
 ++				s.fail(ErrNoOpenVLM)
 ++				s.log.Warn().Msg("OpenVLM: no CM108 with the GPIO1 strap and its own sound card; not opening any")
 ++
 ++				return
 ++			}
+++
+++			// the device opened here must own the sound card Start selected (a re-plug in between can swap them)
+++			if s.alsaCard != nil && s.alsaCard() != strconv.Itoa(d.ALSACardIdx) {
+++				s.fail(fmt.Errorf("%w: the strapped device's card %d is not ALSA_CARD %q", ErrNoOpenVLM, d.ALSACardIdx, s.alsaCard()))
+++				s.log.Warn().Int("card", d.ALSACardIdx).Msg("OpenVLM: the selected device does not own the sound card in use; not opening")
+++
+++				return
+++			}
+++
+++			selected = d
 ++
 + 			s.log.Debug().
 + 				Int("cm108_count", len(descs)).
@@ -1924,10 +2557,21 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++			s.log.Warn().Err(dErr).Msg("OpenVLM: CM108 scan failed; not opening any")
 ++
 ++			return
+++		}
+++
+++		var (
+++			dev HIDDevice
+++			err error
+++		)
+++
+++		if s.pathOpener != nil {
+++			dev, err = s.pathOpener(selected.HIDPath) // Batman #343 P5: the selected device itself
+++		} else {
+++			dev, err = s.opener(OpenVLMVendorID, OpenVLMProductID, preferredSerial)
 + 		}
 + 
-+ 		dev, err := s.opener(OpenVLMVendorID, OpenVLMProductID, preferredSerial)
-+@@ -217,6 +267,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++-		dev, err := s.opener(OpenVLMVendorID, OpenVLMProductID, preferredSerial)
++ 		if err != nil {
 + 			s.log.Error().Err(err).
 + 				Msgf("OpenVLM: failed to open HID device VID=0x%04X PID=0x%04X serial=%q",
 + 					OpenVLMVendorID, OpenVLMProductID, preferredSerial)
@@ -1935,7 +2579,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 
 + 			return
 + 		}
-+@@ -224,6 +275,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -224,6 +326,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 		var closeOnce sync.Once
 + 
 + 		closeDevice := func() {
@@ -1943,7 +2587,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 			closeOnce.Do(func() {
 + 				if cerr := dev.Close(); cerr != nil {
 + 					s.log.Warn().Err(cerr).Msg("OpenVLM: error closing HID device")
-+@@ -243,6 +295,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -243,9 +346,33 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 
 + 		buf := make([]byte, OpenVLMReportSize)
 + 		prevGPIO3 := false
@@ -1951,7 +2595,33 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 		prevVolUp := false
 + 		prevVolDn := false
 + 
-+@@ -254,6 +307,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
+++		// Batman #343 P1: the line as it is now, so the first event does not wait for a change on the CM108
+++		if s.initRead != nil {
+++			if r, rerr := s.initRead(selected.HIDPath); rerr == nil && len(r) >= 3 && r[1]&0xC0 == 0 {
+++				prevGPIO3 = r[2]&OpenVLMGPIO3Mask != 0
+++				firstReport = false
+++
+++				ev := PTTUp
+++				if prevGPIO3 {
+++					ev = PTTDown
+++				}
+++
+++				s.log.Debug().Bool("gpio3", prevGPIO3).Msg("OpenVLM: PTT line read at open")
+++
+++				select {
+++				case ch <- ev:
+++				case <-ctx.Done():
+++					return
+++				}
+++			} else {
+++				s.log.Debug().Err(rerr).Msg("OpenVLM: PTT line not read at open; waiting for the first report")
+++			}
+++		}
+++
++ 		for {
++ 			n, readErr := dev.Read(buf)
++ 			if readErr != nil {
++@@ -254,6 +381,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 				}
 + 
 + 				s.log.Error().Err(readErr).Msg("OpenVLM: HID read error; stopping")
@@ -1959,7 +2629,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 
 + 				return
 + 			}
-+@@ -303,10 +357,12 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -303,10 +431,12 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 				prevVolDn = volDn
 + 			}
 + 
@@ -2002,8 +2672,20 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + 
 + 	wantAux := []AuxEvent{VolumeUpPressed, VolumeUpReleased}
++diff --git a/internal/comms/device/batman343.go b/internal/comms/device/batman343.go
++new file mode 100644
++index 0000000..f1a0093
++--- /dev/null
+++++ b/internal/comms/device/batman343.go
++@@ -0,0 +1,6 @@
+++package device
+++
+++// ReadHIDInput reads the current input report of a hidraw device (HIDIOCGINPUT): [ReportID, IR0, IR1, IR2, IR3].
+++// Batman #343 P1: the OpenVLM source reads the PTT line with it right after the open, so it does not wait for a
+++// state-change report.
+++var ReadHIDInput HIDInputReader = defaultHIDInputReader
 +diff --git a/internal/comms/lifecycle.go b/internal/comms/lifecycle.go
-+index 808dc59..1b6ea8d 100644
++index 808dc59..1f3fe4f 100644
 +--- a/internal/comms/lifecycle.go
 ++++ b/internal/comms/lifecycle.go
 +@@ -2,6 +2,7 @@ package comms
@@ -2068,7 +2750,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	runCtx, stopRun := context.WithCancel(ctx)
 ++	defer stopRun()
 ++
-++	lost := cfg.watchAddress(runCtx, rt, stopRun)
+++	why := cfg.watchAddress(runCtx, rt, stopRun)
 ++
 ++	cfg.Run(runCtx, rt, src)
 + 
@@ -2079,25 +2761,26 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		return nil
 ++	}
 ++
-++	if lost.Load() {
-++		return newWaitErr("no_ipv4", errors.New("the bound address left the interface"))
+++	if r := why.Load(); r != nil {
+++		return newWaitErr(*r, errors.New("the bound interface or address changed"))
 ++	}
 ++
 ++	return sourceEndErr(src)
 + }
 +diff --git a/internal/comms/manager.go b/internal/comms/manager.go
-+index 5f227f8..11f2456 100644
++index 5f227f8..f584d92 100644
 +--- a/internal/comms/manager.go
 ++++ b/internal/comms/manager.go
-+@@ -3,6 +3,7 @@ package comms
++@@ -3,6 +3,8 @@ package comms
 + import (
 + 	"context"
 + 	"sync"
+++	"sync/atomic"
 ++	"time"
 + 
 + 	"github.com/rs/zerolog"
 + 
-+@@ -33,6 +34,15 @@ type CommsManager struct {
++@@ -33,6 +35,22 @@ type CommsManager struct {
 + 	done    chan struct{}
 + 	mu      sync.Mutex
 + 	running bool
@@ -2110,10 +2793,17 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	panicWindow  time.Duration
 ++	panicBackoff time.Duration
 ++	statusPath   string
+++	statusEvery  time.Duration
+++	lastReason   atomic.Pointer[string] // logRound: the reason last logged at Warn (cleared when a round is up)
+++	writerOnce   sync.Once              // P4: one status writer for the whole process
+++	writers      atomic.Int32           // how many status writers ran (tests: exactly one)
+++	writerDone   chan struct{}          // closed when the status writer has returned (tests wait on it)
+++	kickOnce     sync.Once
+++	kick         chan struct{}
 + }
 + 
 + // NewCommsManager creates a new CommsManager. The manager is created at
-+@@ -47,6 +57,12 @@ func NewCommsManager(cfg *config.Config, logger zerolog.Logger, mixer *alsa.Volu
++@@ -47,6 +65,12 @@ func NewCommsManager(cfg *config.Config, logger zerolog.Logger, mixer *alsa.Volu
 + 		startFn: func(cc *CommsConfig) startFunc {
 + 			return cc.Start
 + 		},
@@ -2126,7 +2816,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + 	m.buildFn = m.buildCommsConfig
 + 
-+@@ -55,7 +71,11 @@ func NewCommsManager(cfg *config.Config, logger zerolog.Logger, mixer *alsa.Volu
++@@ -55,7 +79,11 @@ func NewCommsManager(cfg *config.Config, logger zerolog.Logger, mixer *alsa.Volu
 + 
 + // buildCommsConfig reads the current configuration and builds a CommsConfig.
 + func (m *CommsManager) buildCommsConfig() *CommsConfig {
@@ -2138,15 +2828,17 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 		Log:                      m.logger,
 + 		Enable:                   true, // manager only calls Start when enabling
 + 		Iface:                    m.cfg.GetMeshNetInterface(),
-+@@ -143,20 +163,19 @@ func (m *CommsManager) Enable() error {
++@@ -143,20 +171,21 @@ func (m *CommsManager) Enable() error {
 + 	cc := m.buildFn()
 + 
 + 	if err := cc.Validate(); err != nil {
-++		m.sup.set("invalid", "config")
+++		m.setState("invalid", "config")
 ++
 + 		return err
 + 	}
 + 
+++	m.setState("waiting", "none") // Batman #343 P4: until the first round is up
+++
 + 	ctx, cancel := context.WithCancel(context.Background())
 + 	done := make(chan struct{})
 + 
@@ -2163,11 +2855,11 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}()
 + 
 + 	m.cancel = cancel
-+@@ -183,13 +202,13 @@ func (m *CommsManager) Disable() {
++@@ -183,13 +212,13 @@ func (m *CommsManager) Disable() {
 + 	m.cancel = nil
 + 	m.done = nil
 + 	m.running = false
-++	m.sup.set("disabled", "none")
+++	m.setState("disabled", "none") // Batman #343 P4: the status writer keeps its heartbeat
 + 	m.logger.Info().Msg("comms: subsystem disabled")
 + }
 + 
@@ -2284,14 +2976,15 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 
 + // Close closes the current underlying PacketWriter if it implements io.Closer.
 +diff --git a/internal/comms/transmit.go b/internal/comms/transmit.go
-+index a59fa21..bca052d 100644
++index a59fa21..3740fc7 100644
 +--- a/internal/comms/transmit.go
 ++++ b/internal/comms/transmit.go
-+@@ -198,6 +198,8 @@ func (cfg *CommsConfig) beginTransmission(rt *CommsRuntime) {
++@@ -197,7 +197,9 @@ func (cfg *CommsConfig) beginTransmission(rt *CommsRuntime) {
++ 		return
 + 	}
 + 
+++	rt.collidedThisTx.Store(false) // Batman #343 P7: one collision tone per transmission; cleared before it goes live
 + 	rt.Broadcasting.Store(true)
-++	rt.collidedThisTx.Store(false) // Batman #343 P7: one collision tone per transmission
 ++	rt.txSince.Store(uptimeSeconds())
 + 
 + 	// Web mode: the browser provides its own audio I/O and UI feedback,
@@ -2377,14 +3070,21 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 		}
 +diff --git a/internal/config/batman343.go b/internal/config/batman343.go
 +new file mode 100644
-+index 0000000..8de8cff
++index 0000000..5c4bc6b
 +--- /dev/null
 ++++ b/internal/config/batman343.go
-+@@ -0,0 +1,14 @@
++@@ -0,0 +1,41 @@
 ++package config
 ++
+++import (
+++	"strconv"
+++	"strings"
+++)
+++
 ++// GetCommsMaxTxSeconds returns comms.maxTxSeconds and whether it is set (Batman #343 P1; the comms package applies
-++// "0 = off, unset or outside 0..3600 -> 120").
+++// "0 = off, unset or outside 0..3600 -> 120"). Only an integer counts as set: a value that is not one ("120s", "2m",
+++// "", 90.5, true) is reported as unset, so a typo falls back to 120 instead of reading as 0 = no limit (fail-closed;
+++// firmware#53 review).
 ++func (c *Config) GetCommsMaxTxSeconds() (int, bool) {
 ++	c.mu.RLock()
 ++	defer c.mu.RUnlock()
@@ -2393,13 +3093,74 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		return 0, false
 ++	}
 ++
-++	return c.v.GetInt("comms.maxTxSeconds"), true
+++	switch v := c.v.Get("comms.maxTxSeconds").(type) {
+++	case int:
+++		return v, true
+++	case int64:
+++		return int(v), true
+++	case uint64:
+++		if v > 1<<31 {
+++			return 0, false
+++		}
+++
+++		return int(v), true
+++	case string:
+++		n, err := strconv.Atoi(strings.TrimSpace(v))
+++		if err != nil {
+++			return 0, false
+++		}
+++
+++		return n, true
+++	default:
+++		return 0, false
+++	}
+++}
++diff --git a/internal/config/batman343_test.go b/internal/config/batman343_test.go
++new file mode 100644
++index 0000000..8204419
++--- /dev/null
+++++ b/internal/config/batman343_test.go
++@@ -0,0 +1,35 @@
+++package config
+++
+++// Batman #343 P1 (IC-1; firmware#53 review, code MAJOR 1 / security LOW 1): comms.maxTxSeconds counts as set only when
+++// it is an integer. A value viper cannot read as one ("120s", "2m", "abc", "", 90.5, true) used to read as set with
+++// value 0 — which the comms package takes as "no limit" — so a typo turned the transmit limit off (fail-open).
+++// Written before the fix: on cf5959f the malformed cases return (0, true) and FAIL (negative control).
+++
+++import "testing"
+++
+++func TestBatman343_MaxTxSecondsOnlyIntegers(t *testing.T) {
+++	for _, c := range []struct {
+++		yaml    string
+++		want    int
+++		wantSet bool
+++	}{
+++		{"comms:\n  enable: true\n", 0, false},
+++		{"comms:\n  maxTxSeconds: 90\n", 90, true},
+++		{"comms:\n  maxTxSeconds: 0\n", 0, true},
+++		{"comms:\n  maxTxSeconds: -5\n", -5, true}, // set; the comms package maps out-of-range to 120
+++		{"comms:\n  maxTxSeconds: \"120\"\n", 120, true},
+++		{"comms:\n  maxTxSeconds: \" 45 \"\n", 45, true},
+++		{"comms:\n  maxTxSeconds: 120s\n", 0, false},
+++		{"comms:\n  maxTxSeconds: \"2m\"\n", 0, false},
+++		{"comms:\n  maxTxSeconds: abc\n", 0, false},
+++		{"comms:\n  maxTxSeconds: \"\"\n", 0, false},
+++		{"comms:\n  maxTxSeconds: 90.5\n", 0, false},
+++		{"comms:\n  maxTxSeconds: true\n", 0, false},
+++		{"comms:\n  maxTxSeconds: [1, 2]\n", 0, false},
+++	} {
+++		got, set := newAudioTestConfig(t, c.yaml).GetCommsMaxTxSeconds()
+++		if got != c.want || set != c.wantSet {
+++			t.Errorf("%q -> (%d, %v), want (%d, %v)", c.yaml, got, set, c.want, c.wantSet)
+++		}
+++	}
 ++}
 +diff --git a/internal/openmanet/openmanet.go b/internal/openmanet/openmanet.go
-+index 8f8c839..f128f65 100644
++index 8f8c839..4755779 100644
 +--- a/internal/openmanet/openmanet.go
 ++++ b/internal/openmanet/openmanet.go
-+@@ -65,8 +65,13 @@ func Start(staticFS fs.FS) {
++@@ -65,8 +65,15 @@ func Start(staticFS fs.FS) {
 + 	if board.CommsSupported() && cfg.GetCommsEnable() {
 + 		if err := commsManager.Enable(); err != nil {
 + 			log.Error().Err(err).Msg("Failed to enable comms module")
@@ -2409,6 +3170,8 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	} else {
 ++		commsManager.WriteInitialStatus(ctx, board.CommsSupported(), cfg.GetCommsEnable(), nil) // Batman #343 P3
 ++	}
+++
+++	commsManager.StartStatusWriter(ctx) // Batman #343 P4: the one status writer (idempotent)
 ++
 ++	if !board.CommsSupported() {
 + 		log.Warn().Msg("Current board does not support Comms features; skipping initialization of comms module")
