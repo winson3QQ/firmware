@@ -9,7 +9,7 @@ on bat0. Not sent upstream (D20).
 Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmission ended
 --- /dev/null
 +++ b/feeds/openmanet/openmanetd/patches/901-batman-343-comms.patch
-@@ -0,0 +1,3182 @@
+@@ -0,0 +1,3276 @@
 +Batman #343 mesh PTT (design review: Batman-P#38; winson3QQ/Batman#343): openmanetd comms patches P1-P7.
 +P1 transmit limit (comms.maxTxSeconds, default 120; warning at max-10 s; a release is needed after the limit and
 +   after a restart), P2 the first talker keeps the floor for 400 ms, P3 a supervisor loop (back-off, reasons, panics
@@ -2699,6 +2699,100 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++// Batman #343 P1: the OpenVLM source reads the PTT line with it right after the open, so it does not wait for a
 ++// state-change report.
 ++var ReadHIDInput HIDInputReader = defaultHIDInputReader
++diff --git a/internal/comms/device/batman343_sysfs_test.go b/internal/comms/device/batman343_sysfs_test.go
++new file mode 100644
++index 0000000..7b912db
++--- /dev/null
+++++ b/internal/comms/device/batman343_sysfs_test.go
++@@ -0,0 +1,51 @@
+++package device
+++
+++import (
+++	"os"
+++	"path/filepath"
+++	"testing"
+++)
+++
+++// Batman #343: on a real node /sys/bus/usb/devices holds symlinks into /sys/devices (seen on two bench nodes,
+++// 2026-12-18: ). The MapFS tests have plain directories and never saw that, so a VLM-KW
+++// that reads GPIO1 high was never found and openmanetd rested in waiting(no_openvlm). This test builds the real
+++// layout with real symlinks on disk.
+++func TestBatman343_DiscoverFollowsSysfsSymlinks(t *testing.T) {
+++	root := t.TempDir()
+++	dev := filepath.Join(root, "devices/platform/scb/pcie/usb1/1-1/1-1.3")
+++	mk := func(p, content string) {
+++		t.Helper()
+++		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+++			t.Fatal(err)
+++		}
+++		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+++			t.Fatal(err)
+++		}
+++	}
+++	mk(filepath.Join(dev, "idVendor"), "0d8c\n")
+++	mk(filepath.Join(dev, "idProduct"), "0012\n")
+++	mk(filepath.Join(dev, "1-1.3:1.3/0003:0D8C:0012.0001/hidraw/hidraw0/dev"), "243:0\n")
+++	mk(filepath.Join(dev, "1-1.3:1.0/sound/card1/id"), "Device\n")
+++
+++	links := filepath.Join(root, "bus/usb/devices")
+++	if err := os.MkdirAll(links, 0o755); err != nil {
+++		t.Fatal(err)
+++	}
+++	if err := os.Symlink(dev, filepath.Join(links, "1-1.3")); err != nil {
+++		t.Fatal(err)
+++	}
+++	if err := os.Symlink(filepath.Join(dev, "1-1.3:1.3"), filepath.Join(links, "1-1.3:1.3")); err != nil {
+++		t.Fatal(err)
+++	}
+++
+++	descs, err := DiscoverCM108(os.DirFS(root))
+++	if err != nil {
+++		t.Fatal(err)
+++	}
+++	if len(descs) != 1 {
+++		t.Fatalf("found %d CM108 devices through symlinked /sys/bus/usb/devices, want 1: %+v", len(descs), descs)
+++	}
+++	if d := descs[0]; d.HIDPath != "/dev/hidraw0" || d.ALSACardIdx != 1 {
+++		t.Fatalf("got HIDPath %q card %d, want /dev/hidraw0 card 1", d.HIDPath, d.ALSACardIdx)
+++	}
+++}
++diff --git a/internal/comms/device/cm108.go b/internal/comms/device/cm108.go
++index d26901f..f580ff9 100644
++--- a/internal/comms/device/cm108.go
+++++ b/internal/comms/device/cm108.go
++@@ -100,7 +100,9 @@ func DiscoverCM108(fsys fs.FS) ([]CM108Descriptor, error) {
++ 	results := make([]CM108Descriptor, 0, 4)
++ 
++ 	for _, e := range entries {
++-		if !e.IsDir() {
+++		// Batman #343: on Linux every entry of /sys/bus/usb/devices is a symlink into /sys/devices, so
+++		// e.IsDir() is false for all of them; follow the link (fs.Stat) before deciding it is a device.
+++		if !isDirFollow(fsys, usbRoot+"/"+e.Name(), e) {
++ 			continue
++ 		}
++ 
++@@ -136,6 +138,21 @@ func DiscoverCM108(fsys fs.FS) ([]CM108Descriptor, error) {
++ 	return results, nil
++ }
++ 
+++// isDirFollow reports whether the entry is a directory, following a symlink (Batman #343).
+++func isDirFollow(fsys fs.FS, path string, e fs.DirEntry) bool {
+++	if e.IsDir() {
+++		return true
+++	}
+++
+++	if e.Type()&fs.ModeSymlink == 0 {
+++		return false
+++	}
+++
+++	fi, err := fs.Stat(fsys, path)
+++
+++	return err == nil && fi.IsDir()
+++}
+++
++ // isCM108Product reports whether the given USB product ID belongs to the
++ // CM108 family table.
++ func isCM108Product(pid uint16) bool {
 +diff --git a/internal/comms/lifecycle.go b/internal/comms/lifecycle.go
 +index 808dc59..1f3fe4f 100644
 +--- a/internal/comms/lifecycle.go
