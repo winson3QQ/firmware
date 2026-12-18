@@ -9,7 +9,7 @@ on bat0. Not sent upstream (D20).
 Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmission ended
 --- /dev/null
 +++ b/feeds/openmanet/openmanetd/patches/901-batman-343-comms.patch
-@@ -0,0 +1,3512 @@
+@@ -0,0 +1,3712 @@
 +Batman #343 mesh PTT (design review: Batman-P#38; winson3QQ/Batman#343): openmanetd comms patches P1-P7.
 +P1 transmit limit (comms.maxTxSeconds, default 120; warning at max-10 s; a release is needed after the limit and
 +   after a restart), P2 the first talker keeps the floor for 400 ms, P3 a supervisor loop (back-off, reasons, panics
@@ -2207,6 +2207,128 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	Log        zerolog.Logger
 + 	AuxHandler control.AuxEventHandler
 + 	Interrupt  chan os.Signal
++diff --git a/internal/comms/control/batman343_hidclose_test.go b/internal/comms/control/batman343_hidclose_test.go
++new file mode 100644
++index 0000000..6311116
++--- /dev/null
+++++ b/internal/comms/control/batman343_hidclose_test.go
++@@ -0,0 +1,116 @@
+++package control
+++
+++import (
+++	"context"
+++	"errors"
+++	"sync"
+++	"sync/atomic"
+++	"syscall"
+++	"testing"
+++	"time"
+++
+++	"github.com/rs/zerolog"
+++
+++	"github.com/openmanet/openmanetd/internal/comms/device"
+++)
+++
+++// timedMock models hidapi: a Read blocks until Close (as hid_read does), ReadTimeout returns after d with nothing.
+++// It records a Close that happens while a read is still inside the device, the use-after-free that segfaulted
+++// openmanetd when a round ended in-process (Batman #343, seen on a node: SIGSEGV in go-hid hid.go:248).
+++type timedMock struct {
+++	inRead      atomic.Int32
+++	closes      atomic.Int32
+++	closedInUse atomic.Bool
+++	closed      chan struct{}
+++	once        sync.Once
+++}
+++
+++func newTimedMock() *timedMock { return &timedMock{closed: make(chan struct{})} }
+++
+++func (m *timedMock) Read(_ []byte) (int, error) {
+++	m.inRead.Add(1)
+++	defer m.inRead.Add(-1)
+++	<-m.closed
+++
+++	return 0, context.Canceled
+++}
+++
+++func (m *timedMock) ReadTimeout(_ []byte, d time.Duration) (int, error) {
+++	m.inRead.Add(1)
+++	defer m.inRead.Add(-1)
+++
+++	select {
+++	case <-m.closed:
+++		return 0, context.Canceled
+++	case <-time.After(d):
+++		return 0, ErrHIDReadTimeout
+++	}
+++}
+++
+++func (m *timedMock) Close() error {
+++	if m.inRead.Load() > 0 {
+++		m.closedInUse.Store(true)
+++	}
+++
+++	m.closes.Add(1)
+++	m.once.Do(func() { close(m.closed) })
+++
+++	return nil
+++}
+++
+++func TestBatman343_HIDNotClosedDuringRead(t *testing.T) {
+++	m := newTimedMock()
+++	s := &OpenVLMSource{
+++		log:        zerolog.Nop(),
+++		auxCh:      make(chan AuxEvent, openvlmAuxBufSize),
+++		pathOpener: func(string) (HIDDevice, error) { return m, nil },
+++		initRead:   func(string) ([]byte, error) { return makeOpenVLMReport(false), nil },
+++		alsaCard:   func() string { return "2" },
+++		discover:   func() ([]device.CM108Descriptor, error) { return []device.CM108Descriptor{vlmNoSer}, nil },
+++	}
+++
+++	ctx, cancel := context.WithCancel(context.Background())
+++	ch := s.Events(ctx)
+++
+++	if _, ok := firstEvent(t, ch); !ok {
+++		t.Fatal("no first event")
+++	}
+++
+++	time.Sleep(50 * time.Millisecond) // the loop is inside a read now
+++	cancel()                          // the round ends
+++
+++	deadline := time.After(2 * time.Second)
+++
+++	for open := true; open; {
+++		select {
+++		case _, open = <-ch:
+++		case <-deadline:
+++			t.Fatal("Events did not end within 2 s of the round end")
+++		}
+++	}
+++
+++	if m.closedInUse.Load() {
+++		t.Fatal("the HID device was closed while a read was still inside it (hidapi use-after-free)")
+++	}
+++
+++	if m.closes.Load() == 0 {
+++		t.Fatal("the HID device was never closed")
+++	}
+++}
+++
+++// hidapi's "Interrupted system call" (EINTR from its poll) is a retry, not a device error.
+++func TestBatman343_EINTRIsNotAHIDError(t *testing.T) {
+++	for _, c := range []struct {
+++		err  error
+++		want bool
+++	}{
+++		{errors.New("hid read: Interrupted system call"), true},
+++		{syscall.EINTR, true},
+++		{errors.New("hid read: No such device"), false},
+++		{nil, false},
+++	} {
+++		if got := isEINTR(c.err); got != c.want {
+++			t.Errorf("isEINTR(%v) = %v, want %v", c.err, got, c.want)
+++		}
+++	}
+++}
 +diff --git a/internal/comms/control/batman343_mixer_test.go b/internal/comms/control/batman343_mixer_test.go
 +new file mode 100644
 +index 0000000..acdebe9
@@ -2565,7 +2687,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	Err() error
 ++}
 +diff --git a/internal/comms/control/openvlm.go b/internal/comms/control/openvlm.go
-+index 2f02f3c..2a03b5d 100644
++index 2f02f3c..e6078a3 100644
 +--- a/internal/comms/control/openvlm.go
 ++++ b/internal/comms/control/openvlm.go
 +@@ -2,6 +2,7 @@ package control
@@ -2576,15 +2698,58 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	"fmt"
 + 	"io/fs"
 + 	"os"
-+@@ -9,6 +10,7 @@ import (
++@@ -9,6 +10,8 @@ import (
 + 	"strconv"
 + 	"strings"
 + 	"sync"
 ++	"sync/atomic"
+++	"syscall"
 + 	"time"
 + 
 + 	"github.com/rs/zerolog"
-+@@ -135,8 +137,52 @@ type OpenVLMSource struct {
++@@ -75,6 +78,41 @@ func (w *hidDeviceWrapper) Read(b []byte) (int, error) {
++ 	return n, nil
++ }
++ 
+++// ReadTimeout reads one report, waiting at most d; ErrHIDReadTimeout when nothing came (Batman #343 P3).
+++func (w *hidDeviceWrapper) ReadTimeout(b []byte, d time.Duration) (int, error) {
+++	n, err := w.inner.ReadWithTimeout(b, d)
+++	if errors.Is(err, hid.ErrTimeout) || isEINTR(err) {
+++		return 0, ErrHIDReadTimeout
+++	}
+++
+++	if err != nil {
+++		return 0, fmt.Errorf("hid read: %w", err)
+++	}
+++
+++	return n, nil
+++}
+++
+++// isEINTR: hidapi's timed read polls, and a signal the Go runtime sends to the thread (preemption) interrupts the
+++// poll; hidapi then reports "Interrupted system call" as a read error. That is not a device error: read again
+++// (Batman #343, seen on a node: every round ended with reason hid).
+++func isEINTR(err error) bool {
+++	return err != nil && (errors.Is(err, syscall.EINTR) || strings.Contains(err.Error(), "Interrupted system call"))
+++}
+++
+++// ErrHIDReadTimeout: a timed HID read returned with no report (Batman #343 P3).
+++var ErrHIDReadTimeout = errors.New("hid read timeout")
+++
+++// timedHIDReader is a HIDDevice that can read with a timeout. With one, the read loop polls the context between
+++// reads and closes the device itself after the loop; it is never closed from another goroutine while a read is
+++// inside hidapi (Batman #343 P3: closing it there — and hid.Exit with it — segfaulted openmanetd when a round ended
+++// in-process, seen on a node).
+++type timedHIDReader interface {
+++	ReadTimeout(b []byte, d time.Duration) (int, error)
+++}
+++
+++// hidReadPoll bounds how long a round end waits for the HID read loop.
+++const hidReadPoll = 200 * time.Millisecond
+++
++ func (w *hidDeviceWrapper) Close() error {
++ 	err := w.inner.Close()
++ 	_ = hid.Exit()
++@@ -135,8 +173,52 @@ type OpenVLMSource struct {
 + 	log    zerolog.Logger
 + 	opener HIDOpener
 + 	auxCh  chan AuxEvent
@@ -2637,7 +2802,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + const openvlmAuxBufSize = 8
 + 
 + // NewOpenVLMSource constructs an OpenVLMSource backed by the real HIDAPI library.
-+@@ -145,9 +191,13 @@ func NewOpenVLMSource(log zerolog.Logger) EventSource {
++@@ -145,9 +227,13 @@ func NewOpenVLMSource(log zerolog.Logger) EventSource {
 + 		OpenVLMVendorID, OpenVLMProductID)
 + 
 + 	return &OpenVLMSource{
@@ -2654,7 +2819,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + }
 + 
-+@@ -158,6 +208,11 @@ func NewOpenVLMSourceWithOpener(opener HIDOpener, log zerolog.Logger) EventSourc
++@@ -158,6 +244,11 @@ func NewOpenVLMSourceWithOpener(opener HIDOpener, log zerolog.Logger) EventSourc
 + 		log:    log,
 + 		opener: opener,
 + 		auxCh:  make(chan AuxEvent, openvlmAuxBufSize),
@@ -2666,7 +2831,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + }
 + 
-+@@ -183,12 +238,23 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -183,12 +274,23 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 	go func() {
 + 		defer close(ch)
 + 		defer close(s.auxCh)
@@ -2692,7 +2857,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 				if idErr != nil {
 + 					s.log.Debug().Err(idErr).
 + 						Str("hid_path", descs[i].HIDPath).
-+@@ -206,17 +272,53 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -206,17 +308,53 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 
 + 			preferredSerial = preferredOpenVLMSerial(descs)
 + 
@@ -2747,7 +2912,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 
 + 			return
 + 		}
-+@@ -224,6 +326,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -224,6 +362,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 		var closeOnce sync.Once
 + 
 + 		closeDevice := func() {
@@ -2755,7 +2920,23 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 			closeOnce.Do(func() {
 + 				if cerr := dev.Close(); cerr != nil {
 + 					s.log.Warn().Err(cerr).Msg("OpenVLM: error closing HID device")
-+@@ -243,9 +346,33 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -231,7 +370,14 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++ 			})
++ 		}
++ 
++-		stop := context.AfterFunc(ctx, closeDevice)
+++		// Batman #343 P3: a timed reader is closed only by this goroutine, after its loop; only a device without one
+++		// (tests' mocks) is still closed from the context to unblock its Read.
+++		tr, timed := dev.(timedHIDReader)
+++		stop := func() bool { return false }
+++
+++		if !timed {
+++			stop = context.AfterFunc(ctx, closeDevice)
+++		}
++ 
++ 		defer func() {
++ 			stop()
++@@ -243,17 +389,59 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 
 + 		buf := make([]byte, OpenVLMReportSize)
 + 		prevGPIO3 := false
@@ -2787,9 +2968,28 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		}
 ++
 + 		for {
-+ 			n, readErr := dev.Read(buf)
++-			n, readErr := dev.Read(buf)
+++			var (
+++				n       int
+++				readErr error
+++			)
+++
+++			if timed {
+++				n, readErr = tr.ReadTimeout(buf, hidReadPoll)
+++				if errors.Is(readErr, ErrHIDReadTimeout) {
+++					if ctx.Err() != nil {
+++						return
+++					}
+++
+++					continue
+++				}
+++			} else {
+++				n, readErr = dev.Read(buf)
+++			}
+++
 + 			if readErr != nil {
-+@@ -254,6 +381,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++ 				if ctx.Err() != nil {
++ 					return
 + 				}
 + 
 + 				s.log.Error().Err(readErr).Msg("OpenVLM: HID read error; stopping")
@@ -2797,7 +2997,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 
 + 				return
 + 			}
-+@@ -303,10 +431,12 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -303,10 +491,12 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 				prevVolDn = volDn
 + 			}
 + 
