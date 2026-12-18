@@ -9,7 +9,7 @@ on bat0. Not sent upstream (D20).
 Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmission ended
 --- /dev/null
 +++ b/feeds/openmanet/openmanetd/patches/901-batman-343-comms.patch
-@@ -0,0 +1,3712 @@
+@@ -0,0 +1,3718 @@
 +Batman #343 mesh PTT (design review: Batman-P#38; winson3QQ/Batman#343): openmanetd comms patches P1-P7.
 +P1 transmit limit (comms.maxTxSeconds, default 120; warning at max-10 s; a release is needed after the limit and
 +   after a restart), P2 the first talker keeps the floor for 400 ms, P3 a supervisor loop (back-off, reasons, panics
@@ -2209,10 +2209,10 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	Interrupt  chan os.Signal
 +diff --git a/internal/comms/control/batman343_hidclose_test.go b/internal/comms/control/batman343_hidclose_test.go
 +new file mode 100644
-+index 0000000..6311116
++index 0000000..d4fa3b3
 +--- /dev/null
 ++++ b/internal/comms/control/batman343_hidclose_test.go
-+@@ -0,0 +1,116 @@
++@@ -0,0 +1,117 @@
 ++package control
 ++
 ++import (
@@ -2308,9 +2308,10 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		t.Fatal("the HID device was closed while a read was still inside it (hidapi use-after-free)")
 ++	}
 ++
-++	if m.closes.Load() == 0 {
-++		t.Fatal("the HID device was never closed")
+++	if n := m.closes.Load(); n != 1 {
+++		t.Fatalf("the HID device was closed %d times, want exactly 1", n)
 ++	}
+++	// The wrapper's EINTR / timeout mapping needs a real *hid.Device: covered by the node test (PR body).
 ++}
 ++
 ++// hidapi's "Interrupted system call" (EINTR from its poll) is a retry, not a device error.
@@ -2687,7 +2688,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	Err() error
 ++}
 +diff --git a/internal/comms/control/openvlm.go b/internal/comms/control/openvlm.go
-+index 2f02f3c..e6078a3 100644
++index 2f02f3c..0c4e7f4 100644
 +--- a/internal/comms/control/openvlm.go
 ++++ b/internal/comms/control/openvlm.go
 +@@ -2,6 +2,7 @@ package control
@@ -2707,7 +2708,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	"time"
 + 
 + 	"github.com/rs/zerolog"
-+@@ -75,6 +78,41 @@ func (w *hidDeviceWrapper) Read(b []byte) (int, error) {
++@@ -75,6 +78,46 @@ func (w *hidDeviceWrapper) Read(b []byte) (int, error) {
 + 	return n, nil
 + }
 + 
@@ -2725,7 +2726,8 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	return n, nil
 ++}
 ++
-++// isEINTR: hidapi's timed read polls, and a signal the Go runtime sends to the thread (preemption) interrupts the
+++// isEINTR (the string is the operative check: go-hid builds its errors from hidapi's text, so errors.Is never sees
+++// syscall.EINTR; "Interrupted system call" is strerror(EINTR) in glibc and musl). hidapi's timed read polls, and a signal the Go runtime sends to the thread (preemption) interrupts the
 ++// poll; hidapi then reports "Interrupted system call" as a read error. That is not a device error: read again
 ++// (Batman #343, seen on a node: every round ended with reason hid).
 ++func isEINTR(err error) bool {
@@ -2743,13 +2745,17 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	ReadTimeout(b []byte, d time.Duration) (int, error)
 ++}
 ++
+++// The production wrapper must keep its timed read: without it the read loop falls back to closing the device from
+++// the context, and the SIGSEGV returns (firmware#57 review).
+++var _ timedHIDReader = (*hidDeviceWrapper)(nil)
+++
 ++// hidReadPoll bounds how long a round end waits for the HID read loop.
 ++const hidReadPoll = 200 * time.Millisecond
 ++
 + func (w *hidDeviceWrapper) Close() error {
 + 	err := w.inner.Close()
 + 	_ = hid.Exit()
-+@@ -135,8 +173,52 @@ type OpenVLMSource struct {
++@@ -135,8 +178,52 @@ type OpenVLMSource struct {
 + 	log    zerolog.Logger
 + 	opener HIDOpener
 + 	auxCh  chan AuxEvent
@@ -2762,8 +2768,8 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	pathOpener func(path string) (HIDDevice, error)
 ++	initRead   device.HIDInputReader
 ++	alsaCard   func() string
-+ }
-+ 
+++}
+++
 ++// DefaultHIDPathOpener opens one hidraw device by its path (Batman #343 P5), with the same Init / Exit pairing as
 ++// DefaultHIDOpener.
 ++func DefaultHIDPathOpener(path string) (HIDDevice, error) {
@@ -2779,8 +2785,8 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	}
 ++
 ++	return &hidDeviceWrapper{inner: dev}, nil
-++}
-++
++ }
++ 
 ++// InitialPTT implements InitialStater (Batman #343 P1): the line is unknown until Events reports it — right after the
 ++// open, from a HIDIOCGINPUT read of the line (or, if that read fails, with the first HID report) — so a PTT held
 ++// across a restart is not taken as a new press, and the first real press after a restart is not lost.
@@ -2802,7 +2808,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + const openvlmAuxBufSize = 8
 + 
 + // NewOpenVLMSource constructs an OpenVLMSource backed by the real HIDAPI library.
-+@@ -145,9 +227,13 @@ func NewOpenVLMSource(log zerolog.Logger) EventSource {
++@@ -145,9 +232,13 @@ func NewOpenVLMSource(log zerolog.Logger) EventSource {
 + 		OpenVLMVendorID, OpenVLMProductID)
 + 
 + 	return &OpenVLMSource{
@@ -2819,7 +2825,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + }
 + 
-+@@ -158,6 +244,11 @@ func NewOpenVLMSourceWithOpener(opener HIDOpener, log zerolog.Logger) EventSourc
++@@ -158,6 +249,11 @@ func NewOpenVLMSourceWithOpener(opener HIDOpener, log zerolog.Logger) EventSourc
 + 		log:    log,
 + 		opener: opener,
 + 		auxCh:  make(chan AuxEvent, openvlmAuxBufSize),
@@ -2831,7 +2837,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + }
 + 
-+@@ -183,12 +274,23 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -183,12 +279,23 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 	go func() {
 + 		defer close(ch)
 + 		defer close(s.auxCh)
@@ -2857,7 +2863,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 				if idErr != nil {
 + 					s.log.Debug().Err(idErr).
 + 						Str("hid_path", descs[i].HIDPath).
-+@@ -206,17 +308,53 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -206,17 +313,53 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 
 + 			preferredSerial = preferredOpenVLMSerial(descs)
 + 
@@ -2912,7 +2918,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 
 + 			return
 + 		}
-+@@ -224,6 +362,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -224,6 +367,7 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 		var closeOnce sync.Once
 + 
 + 		closeDevice := func() {
@@ -2920,7 +2926,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 			closeOnce.Do(func() {
 + 				if cerr := dev.Close(); cerr != nil {
 + 					s.log.Warn().Err(cerr).Msg("OpenVLM: error closing HID device")
-+@@ -231,7 +370,14 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -231,7 +375,14 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 			})
 + 		}
 + 
@@ -2936,7 +2942,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 
 + 		defer func() {
 + 			stop()
-+@@ -243,17 +389,59 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -243,17 +394,59 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 
 + 		buf := make([]byte, OpenVLMReportSize)
 + 		prevGPIO3 := false
@@ -2997,7 +3003,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 
 + 				return
 + 			}
-+@@ -303,10 +491,12 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
++@@ -303,10 +496,12 @@ func (s *OpenVLMSource) Events(ctx context.Context) <-chan PTTEvent { //nolint:g
 + 				prevVolDn = volDn
 + 			}
 + 
