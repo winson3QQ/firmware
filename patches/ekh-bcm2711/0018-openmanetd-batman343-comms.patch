@@ -9,7 +9,7 @@ on bat0. Not sent upstream (D20).
 Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmission ended
 --- /dev/null
 +++ b/feeds/openmanet/openmanetd/patches/901-batman-343-comms.patch
-@@ -0,0 +1,3718 @@
+@@ -0,0 +1,3727 @@
 +Batman #343 mesh PTT (design review: Batman-P#38; winson3QQ/Batman#343): openmanetd comms patches P1-P7.
 +P1 transmit limit (comms.maxTxSeconds, default 120; warning at max-10 s; a release is needed after the limit and
 +   after a restart), P2 the first talker keeps the floor for 400 ms, P3 a supervisor loop (back-off, reasons, panics
@@ -933,10 +933,10 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++}
 +diff --git a/internal/comms/batman343_sup.go b/internal/comms/batman343_sup.go
 +new file mode 100644
-+index 0000000..3226bd1
++index 0000000..66eb184
 +--- /dev/null
 ++++ b/internal/comms/batman343_sup.go
-+@@ -0,0 +1,627 @@
++@@ -0,0 +1,632 @@
 ++package comms
 ++
 ++// Batman #343 (design review: Batman-P#38) patches P3 (supervisor) and P4 (status file).
@@ -947,7 +947,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++// process; the fifth panic within panicWindow switches to backoff_panic with panicBackoff between rounds until a
 ++// round stays up for stableAfter. The supervisor never stops for good. Its state is in atomics: IsRunning and
 ++// Status never take m.mu, so a Disable holding m.mu while it waits for done cannot deadlock against them.
-++// P4: the status file (root, 0644, key=value lines, temp file + rename) is rewritten every 5 s in every state, by one
+++// P4: the status file (root, 0600 in a 0700 directory — only root reads it; owner 2026-12-18, key=value lines, temp file + rename) is rewritten every 5 s in every state, by one
 ++// writer for the whole process (StartStatusWriter; the manager owns it, the supervisor and Enable / Disable only set
 ++// the state and nudge it). A failed write is logged once, at the change from ok to failing.
 ++
@@ -1406,18 +1406,23 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		b.WriteString(kv[0] + "=" + kv[1] + "\n")
 ++	}
 ++
-++	if err := os.MkdirAll(dirOf(path), 0o755); err != nil {
+++	// Batman #343 (owner 2026-12-18): the file names the last talker's address; nothing non-root needs it.
+++	if err := os.MkdirAll(dirOf(path), 0o700); err != nil {
+++		return err
+++	}
+++
+++	if err := os.Chmod(dirOf(path), 0o700); err != nil { // a directory left by an older openmanetd (0755)
 ++		return err
 ++	}
 ++
 ++	tmp := path + ".tmp"
 ++	_ = os.Remove(tmp) // a temp file left by an interrupted write (IT-1)
 ++
-++	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
+++	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
 ++		return err
 ++	}
 ++
-++	if err := os.Chmod(tmp, 0o644); err != nil {
+++	if err := os.Chmod(tmp, 0o600); err != nil {
 ++		return err
 ++	}
 ++
@@ -1566,10 +1571,10 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++}
 +diff --git a/internal/comms/batman343_sup_test.go b/internal/comms/batman343_sup_test.go
 +new file mode 100644
-+index 0000000..3ddd99d
++index 0000000..49b20d4
 +--- /dev/null
 ++++ b/internal/comms/batman343_sup_test.go
-+@@ -0,0 +1,202 @@
++@@ -0,0 +1,206 @@
 ++package comms
 ++
 ++// Batman #343 (design review: Batman-P#38), openmanetd patches P3 (the comms supervisor loop) and P4 (the status file)
@@ -1718,7 +1723,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	}
 ++}
 ++
-++// P4 / OW-3 / IT-1: the status file is key=value lines with every key, mode 0644, written by temp file + rename;
+++// P4 / OW-3 / IT-1: the status file is key=value lines with every key, mode 0600 in a 0700 directory, written by temp file + rename;
 ++// a temp file left by an interrupted write does not stop the next write and is never what a reader finds.
 ++func TestBatman343_StatusFile(t *testing.T) {
 ++	dir := t.TempDir()
@@ -1758,8 +1763,12 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		}
 ++	}
 ++
-++	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o644 {
-++		t.Errorf("mode %v, want 0644", fi.Mode().Perm())
+++	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+++		t.Errorf("mode %v, want 0600 (only root reads the last talker's address; owner 2026-12-18)", fi.Mode().Perm())
+++	}
+++
+++	if fi, _ := os.Stat(filepath.Dir(path)); fi.Mode().Perm() != 0o700 {
+++		t.Errorf("directory mode %v, want 0700", fi.Mode().Perm())
 ++	}
 ++
 ++	// a reason outside the fixed list never reaches the file
