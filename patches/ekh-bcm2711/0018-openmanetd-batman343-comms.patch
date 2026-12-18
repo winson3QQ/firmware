@@ -9,7 +9,7 @@ on bat0. Not sent upstream (D20).
 Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmission ended
 --- /dev/null
 +++ b/feeds/openmanet/openmanetd/patches/901-batman-343-comms.patch
-@@ -0,0 +1,3727 @@
+@@ -0,0 +1,4350 @@
 +Batman #343 mesh PTT (design review: Batman-P#38; winson3QQ/Batman#343): openmanetd comms patches P1-P7.
 +P1 transmit limit (comms.maxTxSeconds, default 120; warning at max-10 s; a release is needed after the limit and
 +   after a restart), P2 the first talker keeps the floor for 400 ms, P3 a supervisor loop (back-off, reasons, panics
@@ -666,10 +666,10 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++}
 +diff --git a/internal/comms/batman343_rx.go b/internal/comms/batman343_rx.go
 +new file mode 100644
-+index 0000000..f050d49
++index 0000000..8150f94
 +--- /dev/null
 ++++ b/internal/comms/batman343_rx.go
-+@@ -0,0 +1,78 @@
++@@ -0,0 +1,75 @@
 ++package comms
 ++
 ++// Batman #343 (design review: Batman-P#38) receive-side patches:
@@ -718,10 +718,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		rt.Collisions.Add(1)
 ++
 ++		if len(rt.BeepBufferCollision) > 0 && pc.PlaybackBuffer != nil {
-++			select {
-++			case pc.PlaybackBuffer <- rt.BeepBufferCollision:
-++			default:
-++			}
+++			queueFramesNB(pc.PlaybackBuffer, toneFrames(rt.BeepBufferCollision)) // the whole multi-frame tone, never blocking
 ++		}
 ++	}
 ++
@@ -1781,12 +1778,409 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		t.Errorf("a reason with a newline injected a line: %q", b)
 ++	}
 ++}
++diff --git a/internal/comms/batman343_tones_test.go b/internal/comms/batman343_tones_test.go
++new file mode 100644
++index 0000000..446b72a
++--- /dev/null
+++++ b/internal/comms/batman343_tones_test.go
++@@ -0,0 +1,391 @@
+++package comms
+++
+++// Batman #343 alert tones (design v5 erratum after P7, 2026-12-18; trace TN-1..TN-4). On the build 27 image each tone
+++// was one 20 ms pure sine frame and the owner could not hear them on site. Written before the code: on firmware#58
+++// these fail (negative control).
+++
+++import (
+++	"math"
+++	"testing"
+++	"time"
+++
+++	"github.com/rs/zerolog"
+++
+++	"github.com/openmanet/openmanetd/internal/comms/audiopool"
+++	"github.com/openmanet/openmanetd/internal/comms/control"
+++)
+++
+++const toneAmp = 0.2 * 32767
+++
+++// toneRuns splits a tone into frames and returns the lengths (in frames) of its sounding runs and of its silent runs.
+++// A frame is silent when every sample is zero.
+++func toneRuns(t *testing.T, s []int16) (on, off []int) {
+++	t.Helper()
+++
+++	if len(s)%audiopool.FrameSize != 0 {
+++		t.Fatalf("tone is %d samples, not a whole number of %d-sample frames", len(s), audiopool.FrameSize)
+++	}
+++
+++	prev, n := -1, 0
+++
+++	for i := 0; i < len(s); i += audiopool.FrameSize {
+++		sound := 0
+++
+++		for _, v := range s[i : i+audiopool.FrameSize] {
+++			if v != 0 {
+++				sound = 1
+++
+++				break
+++			}
+++		}
+++
+++		if sound != prev && prev != -1 {
+++			if prev == 1 {
+++				on = append(on, n)
+++			} else {
+++				off = append(off, n)
+++			}
+++
+++			n = 0
+++		}
+++
+++		prev = sound
+++		n++
+++	}
+++
+++	if prev == 1 {
+++		on = append(on, n)
+++	} else if prev == 0 {
+++		off = append(off, n)
+++	}
+++
+++	return on, off
+++}
+++
+++// goertzel returns the magnitude of frequency f in s, normalised by len(s).
+++func goertzel(s []int16, f float64) float64 {
+++	w := 2 * math.Pi * f / float64(audiopool.SampleRate)
+++	c := 2 * math.Cos(w)
+++
+++	var s1, s2 float64
+++
+++	for _, v := range s {
+++		s0 := float64(v) + c*s1 - s2
+++		s2, s1 = s1, s0
+++	}
+++
+++	return math.Sqrt(s1*s1+s2*s2-c*s1*s2) / float64(len(s))
+++}
+++
+++// pulse returns the samples of the k-th sounding run (0-based).
+++func pulse(t *testing.T, s []int16, k int) []int16 {
+++	t.Helper()
+++
+++	on, off := toneRuns(t, s)
+++	if k >= len(on) {
+++		t.Fatalf("pulse %d asked, tone has %d", k, len(on))
+++	}
+++
+++	start := 0
+++	for i := 0; i < k; i++ {
+++		start += on[i] + off[i]
+++	}
+++
+++	return s[start*audiopool.FrameSize : (start+on[k])*audiopool.FrameSize]
+++}
+++
+++func dominant(s []int16, cands ...float64) float64 {
+++	best, bestM := 0.0, -1.0
+++
+++	for _, f := range cands {
+++		if m := goertzel(s, f); m > bestM {
+++			best, bestM = f, m
+++		}
+++	}
+++
+++	return best
+++}
+++
+++func eqInts(a, b []int) bool {
+++	if len(a) != len(b) {
+++		return false
+++	}
+++
+++	for i := range a {
+++		if a[i] != b[i] {
+++			return false
+++		}
+++	}
+++
+++	return true
+++}
+++
+++// TN-1: the warning is 3 pulses of 8 frames (160 ms) with 5-frame (100 ms) gaps, fundamental 1 kHz.
+++func TestBatman343_WarnTonePattern(t *testing.T) {
+++	warn, _, _ := batman343Tones(toneAmp)
+++	on, off := toneRuns(t, warn)
+++
+++	if !eqInts(on, []int{8, 8, 8}) || !eqInts(off, []int{5, 5}) {
+++		t.Fatalf("warning runs on=%v off=%v, want on=[8 8 8] off=[5 5]", on, off)
+++	}
+++
+++	for k := 0; k < 3; k++ {
+++		if f := dominant(pulse(t, warn, k), 400, 500, 1000, 1500, 2000); f != 1000 {
+++			t.Errorf("warning pulse %d is mostly %v Hz, want 1000", k, f)
+++		}
+++	}
+++}
+++
+++// TN-3: the collision tone is 5 pulses of 4 frames (80 ms) with 2-frame (40 ms) gaps, alternating 1000 / 800 Hz.
+++func TestBatman343_CollisionTonePattern(t *testing.T) {
+++	_, _, col := batman343Tones(toneAmp)
+++	on, off := toneRuns(t, col)
+++
+++	if !eqInts(on, []int{4, 4, 4, 4, 4}) || !eqInts(off, []int{2, 2, 2, 2}) {
+++		t.Fatalf("collision runs on=%v off=%v, want on=[4 4 4 4 4] off=[2 2 2 2]", on, off)
+++	}
+++
+++	for k := 0; k < 5; k++ {
+++		want := 1000.0
+++		if k%2 == 1 {
+++			want = 800
+++		}
+++
+++		if f := dominant(pulse(t, col, k), 400, 500, 800, 1000, 2000); f != want {
+++			t.Errorf("collision pulse %d is mostly %v Hz, want %v", k, f, want)
+++		}
+++	}
+++}
+++
+++// TN-2 (shape): the time-out tone is one frame of 200 Hz that loops without a click (whole cycles per frame).
+++func TestBatman343_TimeoutToneLoops(t *testing.T) {
+++	_, to, _ := batman343Tones(toneAmp)
+++
+++	if len(to) != audiopool.FrameSize {
+++		t.Fatalf("time-out tone is %d samples, want one frame (%d): it is repeated until release", len(to), audiopool.FrameSize)
+++	}
+++
+++	if f := dominant(to, 150, 200, 250, 300, 400, 1000); f != 200 {
+++		t.Errorf("time-out tone is mostly %v Hz, want 200", f)
+++	}
+++
+++	// looping: the step from the last sample back to the first is no bigger than the largest step inside the frame
+++	maxStep := 0.0
+++	for i := 1; i < len(to); i++ {
+++		maxStep = math.Max(maxStep, math.Abs(float64(to[i])-float64(to[i-1])))
+++	}
+++
+++	if wrap := math.Abs(float64(to[0]) - float64(to[len(to)-1])); wrap > maxStep*1.01 {
+++		t.Errorf("time-out frame does not loop cleanly: wrap step %.0f > largest inner step %.0f", wrap, maxStep)
+++	}
+++}
+++
+++// TN-5: the alert tones are at 0.5 of full scale (owner, 2026-12-18), louder than the start/stop tones (0.2), and do
+++// not clip.
+++func TestBatman343_AlertToneLevel(t *testing.T) {
+++	if batmanAlertAmp < 0.45*32767 || batmanAlertAmp > 0.55*32767 {
+++		t.Fatalf("batmanAlertAmp %v, want 0.5 of full scale (owner, 2026-12-18)", batmanAlertAmp)
+++	}
+++
+++	warn, to, col := batman343Tones(batmanAlertAmp)
+++
+++	for name, s := range map[string][]int16{"warning": warn, "time-out": to, "collision": col} {
+++		peak := 0
+++		for _, v := range s {
+++			if a := int(math.Abs(float64(v))); a > peak {
+++				peak = a
+++			}
+++		}
+++
+++		if peak < 11468 || peak > 18021 { // 0.35 .. 0.55 of full scale
+++			t.Errorf("%s peak %d, want about 0.5 of full scale (16383)", name, peak)
+++		}
+++	}
+++}
+++
+++// TN-4: every tone carries harmonics of its fundamental (2f, 3f, 4f all present, all at or below 4 kHz).
+++func TestBatman343_TonesHaveHarmonics(t *testing.T) {
+++	warn, to, col := batman343Tones(toneAmp)
+++
+++	cases := []struct {
+++		name string
+++		s    []int16
+++		f    float64
+++	}{
+++		{"warning", pulse(t, warn, 0), 1000},
+++		{"time-out", to, 200},
+++		{"collision high", pulse(t, col, 0), 1000},
+++		{"collision low", pulse(t, col, 1), 800},
+++	}
+++
+++	for _, c := range cases {
+++		f0 := goertzel(c.s, c.f)
+++
+++		for h := 2; h <= 4; h++ {
+++			if c.f*float64(h) > 4000 {
+++				t.Errorf("%s: harmonic %d at %v Hz is above 4 kHz", c.name, h, c.f*float64(h))
+++			}
+++
+++			if m := goertzel(c.s, c.f*float64(h)); m < 0.1*f0 {
+++				t.Errorf("%s: harmonic %d (%v Hz) is %.3f of the fundamental, want >= 0.1 (a pure tone is masked easily)", c.name, h, c.f*float64(h), m/f0)
+++			}
+++		}
+++	}
+++}
+++
+++// deepCapRuntime is newCapRuntime with a playback buffer deep enough to keep every queued frame for counting.
+++func deepCapRuntime(stream *atomicStream) *CommsRuntime {
+++	rt := newCapRuntime(stream)
+++	rt.Ports[0].PlaybackBuffer = make(chan []int16, 512)
+++
+++	return rt
+++}
+++
+++func countFrames(rt *CommsRuntime, marker int16) int {
+++	n := 0
+++
+++	for {
+++		select {
+++		case f := <-rt.Ports[0].PlaybackBuffer:
+++			if len(f) > 0 && f[0] == marker {
+++				n++
+++			}
+++		default:
+++			return n
+++		}
+++	}
+++}
+++
+++// TN-1 (timing): the warning sounds at max-10 and again at max-5.
+++func TestBatman343_WarnTwice(t *testing.T) {
+++	stream := &atomicStream{}
+++	rt := deepCapRuntime(stream)
+++	cfg := &CommsConfig{Log: zerolog.Nop(), PttStartDelayMs: -1, MaxTxSeconds: 12, MaxTxSet: true, txUnit: 10 * time.Millisecond}
+++	src := &initialSource{ch: make(chan control.PTTEvent, 4), known: true}
+++	stop := runFor(cfg, rt, src)
+++
+++	defer stop()
+++
+++	src.ch <- control.PTTDown
+++
+++	// a consumer: endTransmission at the limit drains the playback buffer, so count the frames as they are queued
+++	n := 0
+++	deadline := time.Now().Add(2 * time.Second)
+++
+++	for time.Now().Before(deadline) && int(stream.dis.Load()) == 0 {
+++		n += countFrames(rt, 7)
+++		time.Sleep(2 * time.Millisecond)
+++	}
+++
+++	if int(stream.dis.Load()) != 1 {
+++		t.Fatal("the limit did not end the transmission")
+++	}
+++
+++	if n != 2 {
+++		t.Errorf("warning queued %d times before the limit, want 2 (max-10 and max-5)", n)
+++	}
+++}
+++
+++// TN-2: after the limit the time-out tone keeps being queued while PTT is held, and stops once it is released.
+++func TestBatman343_TimeoutToneUntilRelease(t *testing.T) {
+++	stream := &atomicStream{}
+++	rt := deepCapRuntime(stream)
+++	cfg := &CommsConfig{Log: zerolog.Nop(), PttStartDelayMs: -1, MaxTxSeconds: 3, MaxTxSet: true, txUnit: 5 * time.Millisecond, toneTick: 5 * time.Millisecond}
+++	src := &initialSource{ch: make(chan control.PTTEvent, 4), known: true}
+++	stop := runFor(cfg, rt, src)
+++
+++	defer stop()
+++
+++	src.ch <- control.PTTDown
+++	waitFor(t, "the limit ends the transmission", time.Second, func() bool { return int(stream.dis.Load()) == 1 })
+++
+++	got := 0
+++	deadline := time.Now().Add(300 * time.Millisecond)
+++
+++	for time.Now().Before(deadline) {
+++		got += countFrames(rt, 9) // a consumer: the tone must keep coming, not be queued once
+++		time.Sleep(10 * time.Millisecond)
+++	}
+++
+++	if got < 5 {
+++		t.Fatalf("time-out tone: %d frames in 300 ms while PTT is held, want it to keep coming", got)
+++	}
+++
+++	src.ch <- control.PTTUp
+++	time.Sleep(30 * time.Millisecond)
+++	countFrames(rt, 9)
+++	time.Sleep(100 * time.Millisecond)
+++
+++	if n := countFrames(rt, 9); n != 0 {
+++		t.Errorf("time-out tone still queued %d frames after release", n)
+++	}
+++}
+++
+++// TN-2: the time-out tone stops when the round ends (Run returns), it is not left playing into the next round.
+++func TestBatman343_TimeoutToneStopsOnRoundEnd(t *testing.T) {
+++	stream := &atomicStream{}
+++	rt := deepCapRuntime(stream)
+++	cfg := &CommsConfig{Log: zerolog.Nop(), PttStartDelayMs: -1, MaxTxSeconds: 3, MaxTxSet: true, txUnit: 5 * time.Millisecond, toneTick: 5 * time.Millisecond}
+++	src := &initialSource{ch: make(chan control.PTTEvent, 4), known: true}
+++	stop := runFor(cfg, rt, src)
+++
+++	src.ch <- control.PTTDown
+++	waitFor(t, "the limit ends the transmission", time.Second, func() bool { return int(stream.dis.Load()) == 1 })
+++	waitFor(t, "the time-out tone is queued", time.Second, func() bool { return countFrames(rt, 9) > 0 })
+++	stop()
+++	countFrames(rt, 9)
+++	time.Sleep(60 * time.Millisecond)
+++
+++	if n := countFrames(rt, 9); n != 0 {
+++		t.Errorf("time-out tone queued %d frames after the round ended", n)
+++	}
+++}
+++
+++// TN-2: a transmission released before the limit gets no time-out tone.
+++func TestBatman343_NoTimeoutToneWhenReleasedEarly(t *testing.T) {
+++	stream := &atomicStream{}
+++	rt := deepCapRuntime(stream)
+++	cfg := &CommsConfig{Log: zerolog.Nop(), PttStartDelayMs: -1, MaxTxSeconds: 20, MaxTxSet: true, txUnit: 5 * time.Millisecond, toneTick: 5 * time.Millisecond}
+++	src := &initialSource{ch: make(chan control.PTTEvent, 4), known: true}
+++	stop := runFor(cfg, rt, src)
+++
+++	defer stop()
+++
+++	src.ch <- control.PTTDown
+++	waitFor(t, "transmission starts", time.Second, func() bool { return int(stream.en.Load()) == 1 })
+++	src.ch <- control.PTTUp
+++	time.Sleep(200 * time.Millisecond) // past max (100 ms)
+++
+++	if n := countFrames(rt, 9); n != 0 {
+++		t.Errorf("time-out tone queued %d frames although PTT was released before the limit", n)
+++	}
+++}
+++
+++// TN-3 (queueing): the whole multi-frame collision tone is queued, frame by frame, once per transmission.
+++func TestBatman343_CollisionQueuesWholeTone(t *testing.T) {
+++	cfg := &CommsConfig{Log: zerolog.Nop(), Loopback: true}
+++	tone := make([]int16, 3*audiopool.FrameSize)
+++	for i := range tone {
+++		tone[i] = 5
+++	}
+++
+++	_, pc := feed(t, cfg, func(rt *CommsRuntime, _ *PortChannel) {
+++		rt.Broadcasting.Store(true)
+++		rt.BeepBufferCollision = tone
+++	},
+++		mockPacket{data: rtpRaw(t, 111, 0xB, 1, 40), src: talkerB},
+++		mockPacket{data: rtpRaw(t, 111, 0xB, 2, 40), src: talkerB},
+++	)
+++
+++	n := 0
+++
+++	for len(pc.PlaybackBuffer) > 0 {
+++		if f := <-pc.PlaybackBuffer; len(f) == audiopool.FrameSize && f[0] == 5 {
+++			n++
+++		}
+++	}
+++
+++	if n != 3 {
+++		t.Errorf("collision tone: %d frames queued, want the whole 3-frame tone once", n)
+++	}
+++}
 +diff --git a/internal/comms/batman343_tx.go b/internal/comms/batman343_tx.go
 +new file mode 100644
-+index 0000000..6b0f534
++index 0000000..c8b5d57
 +--- /dev/null
 ++++ b/internal/comms/batman343_tx.go
-+@@ -0,0 +1,181 @@
++@@ -0,0 +1,390 @@
 ++package comms
 ++
 ++// Batman #343 (design review: Batman-P#38) patch P1, the transmit limit (D6):
@@ -1831,12 +2225,19 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	cfg      *CommsConfig
 ++	rt       *CommsRuntime
 ++	warnT    *time.Timer
+++	warn2T   *time.Timer
 ++	stopT    *time.Timer
 ++	warnC    <-chan time.Time
+++	warn2C   <-chan time.Time
 ++	stopC    <-chan time.Time
 ++	armed    bool // a release has been seen (or read) since this run began
 ++	timedOut bool
+++	toneT    *time.Ticker // tops up the time-out tone while timedOut (PTT still held)
+++	toneC    <-chan time.Time
 ++}
+++
+++// batmanWarnAgain: the second warning, this many seconds before the limit.
+++const batmanWarnAgain = 5
 ++
 ++func (cfg *CommsConfig) newTxLimiter(rt *CommsRuntime, src control.EventSource) *txLimiter {
 ++	// A source that cannot report its line (web, nanoPTT) has no stuck-line case: its presses are always fresh.
@@ -1870,6 +2271,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++func (l *txLimiter) allowToggleOn() bool {
 ++	if l.timedOut {
 ++		l.timedOut = false
+++		l.stopTone()
 ++
 ++		return false
 ++	}
@@ -1877,7 +2279,47 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	return true
 ++}
 ++
-++func (l *txLimiter) released() { l.armed = true; l.timedOut = false }
+++func (l *txLimiter) released() { l.armed = true; l.timedOut = false; l.stopTone() }
+++
+++func (l *txLimiter) stopTone() {
+++	if l.toneT != nil {
+++		l.toneT.Stop()
+++	}
+++
+++	l.toneT, l.toneC = nil, nil
+++}
+++
+++// topUp keeps batmanToneLead frames of the time-out tone queued on the playing port while PTT is still held.
+++func (l *txLimiter) topUp() {
+++	if !l.timedOut || len(l.rt.BeepBufferTimeout) == 0 {
+++		l.stopTone()
+++
+++		return
+++	}
+++
+++	pc := toneTarget(l.rt)
+++	if pc == nil {
+++		l.cfg.queueTone(l.rt, l.rt.BeepBufferTimeout) // wakes a stream (or the no-stream port) like the first frame did
+++
+++		return
+++	}
+++
+++	pc.armBeepSleep(l.cfg.toneTickEvery() + beepWakeWindow) // a stream woken for the tone stays awake while it plays
+++
+++	for len(pc.PlaybackBuffer) < batmanToneLead && len(pc.PlaybackBuffer) < cap(pc.PlaybackBuffer) {
+++		if queueFramesNB(pc.PlaybackBuffer, toneFrames(l.rt.BeepBufferTimeout)) == 0 {
+++			return
+++		}
+++	}
+++}
+++
+++func (cfg *CommsConfig) toneTickEvery() time.Duration {
+++	if cfg.toneTick > 0 {
+++		return cfg.toneTick
+++	}
+++
+++	return batmanToneTickDefault
+++}
 ++
 ++// started arms the timers when beginTransmission actually started a transmission.
 ++func (l *txLimiter) started() {
@@ -1896,6 +2338,11 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++		l.warnC = l.warnT.C
 ++	}
 ++
+++	if m > batmanWarnAgain {
+++		l.warn2T = time.NewTimer(time.Duration(m-batmanWarnAgain) * u)
+++		l.warn2C = l.warn2T.C
+++	}
+++
 ++	l.stopT = time.NewTimer(time.Duration(m) * u)
 ++	l.stopC = l.stopT.C
 ++}
@@ -1908,29 +2355,38 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	l.stop()
 ++}
 ++
+++// stop ends everything the limiter runs: its timers and the time-out tone (a round that ends stops the tone).
 ++func (l *txLimiter) stop() {
-++	if l.warnT != nil {
-++		l.warnT.Stop()
-++	}
-++
-++	if l.stopT != nil {
-++		l.stopT.Stop()
-++	}
-++
-++	l.warnT, l.stopT, l.warnC, l.stopC = nil, nil, nil, nil
+++	l.stopTimers()
+++	l.stopTone()
 ++}
 ++
-++func (l *txLimiter) warn() {
-++	l.warnT, l.warnC = nil, nil
+++func (l *txLimiter) stopTimers() {
+++	for _, t := range []*time.Timer{l.warnT, l.warn2T, l.stopT} {
+++		if t != nil {
+++			t.Stop()
+++		}
+++	}
+++
+++	l.warnT, l.warn2T, l.stopT, l.warnC, l.warn2C, l.stopC = nil, nil, nil, nil, nil, nil
+++}
+++
+++// warn plays the warning; second is the max-5 one (each timer fires once).
+++func (l *txLimiter) warn(second bool) {
+++	if second {
+++		l.warn2T, l.warn2C = nil, nil
+++	} else {
+++		l.warnT, l.warnC = nil, nil
+++	}
 ++
 ++	if l.rt.Broadcasting.Load() && len(l.rt.BeepBufferWarn) > 0 {
 ++		l.cfg.drainPlaybackBuffer(l.rt)
-++		l.cfg.queueBeep(l.rt, l.rt.BeepBufferWarn)
+++		l.cfg.queueTone(l.rt, l.rt.BeepBufferWarn)
 ++	}
 ++}
 ++
 ++func (l *txLimiter) timeout() {
-++	l.stop()
+++	l.stopTimers()
 ++
 ++	if !l.rt.Broadcasting.Load() {
 ++		return
@@ -1942,31 +2398,178 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	l.rt.TotTrips.Add(1)
 ++
 ++	if len(l.rt.BeepBufferTimeout) > 0 {
-++		l.cfg.queueBeep(l.rt, l.rt.BeepBufferTimeout) // the port that plays, like the stop tone (firmware#53 review)
+++		// the port that plays, like the stop tone (firmware#53 review); then topped up until PTT is released
+++		l.cfg.queueTone(l.rt, l.rt.BeepBufferTimeout)
+++		l.toneT = time.NewTicker(l.cfg.toneTickEvery())
+++		l.toneC = l.toneT.C
+++		l.topUp()
 ++	}
 ++}
 ++
-++// batman343Tones: one frame each — warning 1500 Hz, time-out 400 Hz, collision 2000 Hz then 800 Hz (half a frame
-++// each). The owner judges them by ear on the bench (T11, T13).
-++func batman343Tones(amp float64) (warn, timeout, collision []int16) {
-++	n := audiopool.FrameSize
-++	warn, timeout, collision = make([]int16, n), make([]int16, n), make([]int16, n)
-++	sr := float64(audiopool.SampleRate)
+++// Batman #343 alert tones (design v5 erratum after P7, 2026-12-18): the first version played one 20 ms pure sine frame
+++// per alert and the owner could not hear them on site. Now, after IEC 60601-1-8 (a train of pulses, each with
+++// harmonics, fundamental 150 Hz - 1 kHz), ISO 7731 (a rhythm that is recognised) and two-way radio practice (a warning
+++// before the limit, a continuous low tone until PTT is released):
+++//   - warning: 3 pulses of 8 frames (160 ms) with 5-frame (100 ms) gaps, 1 kHz; at max-10 s and again at max-5 s;
+++//   - time-out: one frame of 200 Hz (whole cycles, it loops cleanly), topped up while PTT is held after the limit;
+++//   - collision: 5 pulses of 4 frames (80 ms) with 2-frame (40 ms) gaps, alternating 1000 / 800 Hz.
+++//
+++// Pitches and level chosen by the owner by ear on the VLM handset (2026-12-18).
+++//
+++// Every tone is a fundamental plus harmonics 2-4 (all at or below 4 kHz), at 0.5 of full scale (lifecycle.go). The
+++// playback callback takes one frame per period from PlaybackBuffer, so a tone is queued frame by frame (queueTone).
+++// batmanAlertAmp: the alert tones' level, 0.5 of full scale — about 8 dB above the start/stop tones (0.2), chosen by
+++// the owner by ear on the VLM handset (2026-12-18); the harmonic mix keeps the peak near it, no clipping.
+++const batmanAlertAmp = 0.5 * 32767
+++
+++const (
+++	batmanWarnPulseFrames = 8
+++	batmanWarnGapFrames   = 5
+++	batmanColPulseFrames  = 4
+++	batmanColGapFrames    = 2
+++	batmanToneRampSamples = 240 // 5 ms fade in / out at each pulse edge: no click
+++	batmanToneLead        = 10  // time-out tone: frames kept queued ahead while PTT is held
+++	batmanToneTickDefault = 100 * time.Millisecond
+++)
+++
+++// harmonic sample i of a tone with fundamental f: f + 2f/2 + 3f/3 + 4f/4, scaled so the peak stays near amp.
+++func harmonicSample(f float64, i int, amp float64) float64 {
+++	t := float64(i) / float64(audiopool.SampleRate)
+++	s := 0.0
+++
+++	for h := 1; h <= 4; h++ {
+++		s += math.Sin(2*math.Pi*f*float64(h)*t) / float64(h)
+++	}
+++
+++	return s / 2.0833 * amp // 1 + 1/2 + 1/3 + 1/4
+++}
+++
+++// appendPulse appends frames of a pulse at f (with fade in/out) and then gap frames of silence.
+++func appendPulse(dst []int16, f float64, frames, gap int, amp float64) []int16 {
+++	n := frames * audiopool.FrameSize
 ++
 ++	for i := 0; i < n; i++ {
-++		t := float64(i) / sr
-++		warn[i] = int16(math.Sin(2*math.Pi*1500*t) * amp)
-++		timeout[i] = int16(math.Sin(2*math.Pi*400*t) * amp)
+++		g := 1.0
+++		if i < batmanToneRampSamples {
+++			g = float64(i) / batmanToneRampSamples
+++		} else if n-1-i < batmanToneRampSamples {
+++			g = float64(n-1-i) / batmanToneRampSamples
+++		}
 ++
-++		f := 2000.0
-++		if i >= n/2 {
+++		v := int16(harmonicSample(f, i, amp) * g)
+++		if v == 0 {
+++			v = 1 // a sounding frame never reads as silence (a gap is all zeros)
+++		}
+++
+++		dst = append(dst, v)
+++	}
+++
+++	return append(dst, make([]int16, gap*audiopool.FrameSize)...)
+++}
+++
+++func batman343Tones(amp float64) (warn, timeout, collision []int16) {
+++	for k := 0; k < 3; k++ {
+++		gap := batmanWarnGapFrames
+++		if k == 2 {
+++			gap = 0
+++		}
+++
+++		warn = appendPulse(warn, 1000, batmanWarnPulseFrames, gap, amp)
+++	}
+++
+++	timeout = make([]int16, audiopool.FrameSize) // 200 Hz x 20 ms = 4 whole cycles: loops without a step
+++	for i := range timeout {
+++		timeout[i] = int16(harmonicSample(200, i, amp))
+++	}
+++
+++	for k := 0; k < 5; k++ {
+++		f, gap := 1000.0, batmanColGapFrames
+++		if k%2 == 1 {
 ++			f = 800
 ++		}
 ++
-++		collision[i] = int16(math.Sin(2*math.Pi*f*t) * amp)
+++		if k == 4 {
+++			gap = 0
+++		}
+++
+++		collision = appendPulse(collision, f, batmanColPulseFrames, gap, amp)
 ++	}
 ++
 ++	return warn, timeout, collision
+++}
+++
+++// toneFrames splits a tone into playback frames (a shorter tail stays as it is).
+++func toneFrames(tone []int16) [][]int16 {
+++	var out [][]int16
+++
+++	for i := 0; i < len(tone); i += audiopool.FrameSize {
+++		end := min(i+audiopool.FrameSize, len(tone))
+++		out = append(out, tone[i:end])
+++	}
+++
+++	return out
+++}
+++
+++// queueFramesNB queues frames into buf without blocking; it stops at the first full slot and returns how many went in.
+++func queueFramesNB(buf chan []int16, frames [][]int16) int {
+++	for i, f := range frames {
+++		select {
+++		case buf <- f:
+++		default:
+++			return i
+++		}
+++	}
+++
+++	return len(frames)
+++}
+++
+++// toneTarget is the port whose stream plays now (queueBeep's first choice), or nil.
+++func toneTarget(rt *CommsRuntime) *PortChannel {
+++	for _, pc := range rt.Ports {
+++		if pc.PlaybackBuffer != nil && pc.playbackIsRunning() {
+++			return pc
+++		}
+++	}
+++
+++	return nil
+++}
+++
+++// queueTone queues a multi-frame tone. The first frame goes through queueBeep (its port choice, waking a sleeping
+++// stream) when that cannot block; the rest follow without blocking (a full buffer cuts the tone short, it never
+++// stalls the caller). A stream woken for the tone is kept awake for the whole tone.
+++func (cfg *CommsConfig) queueTone(rt *CommsRuntime, tone []int16) {
+++	frames := toneFrames(tone)
+++	if len(frames) == 0 {
+++		return
+++	}
+++
+++	pc := toneTarget(rt)
+++	if pc == nil {
+++		for _, p := range rt.Ports {
+++			if p.PlaybackBuffer != nil && len(p.PlaybackBuffer) >= cap(p.PlaybackBuffer) {
+++				return // queueBeep could block on this port
+++			}
+++		}
+++
+++		cfg.queueBeep(rt, frames[0])
+++		frames = frames[1:]
+++
+++		if pc = toneTarget(rt); pc != nil {
+++			pc.armBeepSleep(time.Duration(len(frames)+1)*20*time.Millisecond + beepWakeWindow)
+++		} else {
+++			for _, p := range rt.Ports {
+++				if p.PlaybackBuffer != nil {
+++					pc = p
+++
+++					break
+++				}
+++			}
+++		}
+++	}
+++
+++	if pc != nil {
+++		queueFramesNB(pc.PlaybackBuffer, frames)
+++	}
 ++}
 +diff --git a/internal/comms/batman343_tx_test.go b/internal/comms/batman343_tx_test.go
 +new file mode 100644
@@ -2179,7 +2782,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	}
 ++}
 +diff --git a/internal/comms/config.go b/internal/comms/config.go
-+index 56a3699..ee7457f 100644
++index 56a3699..022e0e4 100644
 +--- a/internal/comms/config.go
 ++++ b/internal/comms/config.go
 +@@ -48,6 +48,17 @@ type CommsRuntime struct { //nolint:govet // fieldalignment: mu must sit directl
@@ -2200,7 +2803,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	// PlaybackOutputLatency is the actual output latency the backend
 + 	// granted when the per-port playback streams were opened. The TX
 + 	// path uses it in beginTransmission to delay SetTxEnabled(true)
-+@@ -102,6 +113,15 @@ func (rt *CommsRuntime) SetBroadcast(bs BroadcastCapture) {
++@@ -102,6 +113,18 @@ func (rt *CommsRuntime) SetBroadcast(bs BroadcastCapture) {
 + // owned by *Service (returned by Start via SetDefault) so the static
 + // config and the per-startup runtime have distinct lifetimes.
 + type CommsConfig struct {
@@ -2209,6 +2812,9 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 ++	MaxTxSeconds int
 ++	MaxTxSet     bool
 ++	txUnit       time.Duration
+++	// Batman #343 tones: how often the time-out tone is topped up while PTT is held (zero value = 100 ms; tests
+++	// shorten it)
+++	toneTick time.Duration
 ++	// Batman #343 P3: the address watch (zero values = net.InterfaceByName, every 5 s; tests replace them)
 ++	ifaceCheck func(name string) (index int, addrs []string, err error)
 ++	addrEvery  time.Duration
@@ -3162,7 +3768,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + // CM108 family table.
 + func isCM108Product(pid uint16) bool {
 +diff --git a/internal/comms/lifecycle.go b/internal/comms/lifecycle.go
-+index 808dc59..23977a4 100644
++index 808dc59..4ad1853 100644
 +--- a/internal/comms/lifecycle.go
 ++++ b/internal/comms/lifecycle.go
 +@@ -2,6 +2,7 @@ package comms
@@ -3173,7 +3779,19 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	"fmt"
 + 	"math"
 + 	"os"
-+@@ -69,7 +70,9 @@ func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (cleanup func(), er
++@@ -46,7 +47,10 @@ func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (cleanup func(), er
++ 	// (transmit.go beginTransmission/endTransmission) uses to inject
++ 	// start/stop beep tones. The malgo playback callback drains it
++ 	// before falling through to playoutOneFrame.
++-	const beepChannelDepth = 4
+++	// Batman #343 tones: deep enough for the longest alert tone queued at once (the warning, 34 frames). Tone frames
+++	// play before voice, as the start/stop tones always did: the warning sounds while this node transmits, and the
+++	// time-out tone while PTT is still held after the limit (it stops at release, then voice plays again).
+++	const beepChannelDepth = 64
++ 
++ 	slots := make([]audio.PortSlot, 0, len(rt.Ports))
++ 
++@@ -69,7 +73,9 @@ func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (cleanup func(), er
 + 		})
 + 	}
 + 
@@ -3184,7 +3802,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	if hwErr != nil {
 + 		// The SetStream hooks may have stored streams that StartHardware's
 + 		// unwind already closed; detach them so a later toggle or beep can
-+@@ -91,13 +94,7 @@ func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (cleanup func(), er
++@@ -91,13 +97,7 @@ func (cfg *CommsConfig) startHardwareAudio(rt *CommsRuntime) (cleanup func(), er
 + 
 + 	// Detach the per-port streams before the hardware cleanup closes
 + 	// them, for the same freed-device reason as the failure path above.
@@ -3199,7 +3817,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 
 + 	return wrapped, nil
 + }
-+@@ -252,8 +249,9 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
++@@ -252,8 +252,9 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 + // consecutive failure logs at Debug so a permanently absent dongle doesn't
 + // produce ~17k Warn lines/day. Returns true when audio is up.
 + func (cfg *CommsConfig) tryAudioRecovery(rt *CommsRuntime, attempt int) bool {
@@ -3210,7 +3828,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 		(attempt == 1 || attempt%recoveryDetectEveryNth == 0) {
 + 		cfg.detectALSACard()
 + 	}
-+@@ -321,7 +319,13 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -321,7 +322,13 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 	cfg.applyDefaults()
 + 
 + 	if cfg.ControlSource != controlSourceWeb {
@@ -3225,11 +3843,12 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 			control.DetectAndSetALSACard(cfg.Log)
 + 		}
 + 	}
-+@@ -361,10 +365,12 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -361,10 +368,13 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 		beepStop[i] = int16(math.Sin(2*math.Pi*600*float64(i)/float64(audiopool.SampleRate)) * beepAmp)
 + 	}
 + 
-++	beepWarn, beepTimeout, beepCollision := batman343Tones(beepAmp)
+++	// Batman #343: the alert tones are louder than the start/stop tones (batmanAlertAmp, batman343_tx.go)
+++	beepWarn, beepTimeout, beepCollision := batman343Tones(batmanAlertAmp)
 ++
 + 	// ── network ────────────────────────────────────────────────────────────
 + 	ports, localIP, netErr := cfg.buildNetwork()
@@ -3239,7 +3858,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + 
 + 	// Per-port decoders: allocated after buildNetwork so every
-+@@ -383,6 +389,10 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -383,6 +393,10 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 		Ports:           ports,
 + 		BeepBufferStart: beepStart,
 + 		BeepBufferStop:  beepStop,
@@ -3250,7 +3869,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + 
 + 	rt.LocalIP.Store(&localIP)
-+@@ -436,9 +446,41 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
++@@ -436,9 +450,41 @@ func (cfg *CommsConfig) Start(ctx context.Context) error {
 + 	}()
 + 
 + 	// ── run loop ───────────────────────────────────────────────────────────
@@ -3503,7 +4122,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 
 + // Close closes the current underlying PacketWriter if it implements io.Closer.
 +diff --git a/internal/comms/transmit.go b/internal/comms/transmit.go
-+index a59fa21..3740fc7 100644
++index a59fa21..56e7181 100644
 +--- a/internal/comms/transmit.go
 ++++ b/internal/comms/transmit.go
 +@@ -197,7 +197,9 @@ func (cfg *CommsConfig) beginTransmission(rt *CommsRuntime) {
@@ -3552,7 +4171,7 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	}
 + 
 + 	// In-run audio recovery: when hardware audio failed at startup (or the
-+@@ -327,8 +331,16 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
++@@ -327,8 +331,20 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
 + 		recoverC = recoverTick.C
 + 	}
 + 
@@ -3563,13 +4182,17 @@ Batman-Witness: file usr/bin/openmanetd comms: transmit limit reached; transmiss
 + 	for {
 + 		select {
 ++		case <-lim.warnC:
-++			lim.warn()
+++			lim.warn(false)
+++		case <-lim.warn2C:
+++			lim.warn(true)
+++		case <-lim.toneC:
+++			lim.topUp()
 ++		case <-lim.stopC:
 ++			lim.timeout()
 + 		case <-ctx.Done():
 + 			cfg.Log.Info().Msg("comms context canceled; exiting run loop")
 + 
-+@@ -348,16 +360,23 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
++@@ -348,16 +364,23 @@ func (cfg *CommsConfig) Run(parentCtx context.Context, rt *CommsRuntime, src con
 + 
 + 			switch ev {
 + 			case control.PTTDown:
