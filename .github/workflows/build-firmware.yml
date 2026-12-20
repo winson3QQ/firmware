@@ -46,12 +46,18 @@ on:
       USIGN_PUBLIC_KEY:
         description: 'usign public key matching USIGN_PRIVATE_KEY, installed into images as the trusted opkg key.'
         required: false
+    outputs:
+      sums:
+        description: 'Batman #108 P1 (contract C4): sha256sum lines of the five release files (ekh-bcm2711, not checks_only); empty otherwise. release-build.yml attest checks them.'
+        value: ${{ jobs.build.outputs.sums }}
 
 jobs:
   build:
     name: Build ${{ inputs.board }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
 
     steps:
       - name: Checkout repository
@@ -300,6 +306,19 @@ jobs:
           bash scripts/test-rc-button.sh witness-root   # #254 prov-unit-button: the SHIPPED reset buttons never wipe
           # the -wbox steps build-board.sh runs (scripts/lib-wbox.sh), on a fake feed — no build
           bash scripts/test-build-board-wbox.sh
+          # Batman #108 §3.2, §3.4: the local build's SBOM step (scripts/lib-sbom.sh) and the attest job's input check
+          bash scripts/test-build-board-sbom.sh
+          bash scripts/test-check-release-attest-inputs.sh
+          # Batman #108 C11: go-version-m.txt — the staged go's raw `go version -m` over the rootfs, paths relative to
+          # its root, Pi 4 only, in the firmware-<board> artifact (not one of the five sums names); the SBOM job reads it
+          if [ "${{ inputs.board }}" = ekh-bcm2711 ]; then
+            V=$(sed -n 's/^GO_DEFAULT_VERSION:=//p' feeds/openmanet/lang/golang/golang-values.mk | head -1)
+            GO=$PWD/staging_dir/hostpkg/lib/go-$V/bin/go
+            [ -n "$V" ] && [ -x "$GO" ] || { echo "no staged go ($GO)"; exit 1; }
+            mkdir -p "artifacts/${{ inputs.board }}"
+            (cd witness-root && "$GO" version -m .) > "artifacts/${{ inputs.board }}/go-version-m.txt"
+            [ -s "artifacts/${{ inputs.board }}/go-version-m.txt" ] || { echo "go-version-m.txt is empty"; exit 1; }
+          fi
           rm -rf witness-root
 
       # #89 A/B OTA: repackage the standard image's rootfs+boot into the batman A/B sysupgrade tar
@@ -362,6 +381,17 @@ jobs:
           sudo losetup -d "$LOOP" || true
           ls -lah "artifacts/${{ inputs.board }}"
 
+      # Batman #108 P1 (contract C4): the five release files' sums, handed to release-build.yml's attest through the
+      # workflow_call output, so a file replaced after this job (another job of the run) is caught before attesting
+      - name: Release file sums (Batman #108)
+        id: sums
+        if: ${{ !inputs.checks_only && inputs.board == 'ekh-bcm2711' }}
+        run: |
+          cd "artifacts/${{ inputs.board }}"
+          S=$(sha256sum ab-payload-ekh-bcm2711.tar.gz boot.img boot.sig root.squashfs kernel.config)
+          [ "$(printf '%s\n' "$S" | wc -l)" = 5 ] || { echo "want five sums"; exit 1; }
+          { echo 'sums<<SUMS_EOF'; printf '%s\n' "$S"; echo 'SUMS_EOF'; } >> "$GITHUB_OUTPUT"
+
       - name: Upload build artifacts
         if: ${{ !inputs.checks_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
@@ -396,3 +426,58 @@ jobs:
           name: build-log-${{ inputs.board }}
           path: build.log
           retention-days: 30
+
+  # Batman #108 §3.4: the image's SBOM from the PINNED Batman generator, after the build job (its first `- name: Upload`
+  # stays the build job's). contents: read only, no secret (P5, P6); made twice and compared; the generator's own fixture
+  # test runs first. Uploads only sbom-<board>; release-build.yml's attest checks it with the five files.
+  sbom:
+    name: SBOM ${{ inputs.board }}
+    needs: build
+    if: ${{ !inputs.checks_only && inputs.board == 'ekh-bcm2711' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803   # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8.0.2
+        with:
+          name: firmware-${{ inputs.board }}
+          path: ${{ runner.temp }}/fw
+      - name: Tools (squashfs-tools >= 4.6, mtools, dosfstools)
+        timeout-minutes: 10
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq squashfs-tools mtools dosfstools
+      - name: The generator at the pinned Batman commit
+        timeout-minutes: 10
+        run: |
+          PIN=$(sed -n 's/^src-git batman [^ ]*\^\([0-9a-f]\{40\}\)$/\1/p' feeds.conf.default)
+          [ -n "$PIN" ] || { echo "no 40-hex Batman pin in feeds.conf.default"; exit 1; }
+          git init -q "$RUNNER_TEMP/gen"
+          git -C "$RUNNER_TEMP/gen" fetch -q --depth 1 https://github.com/winson3QQ/Batman.git "$PIN"
+          git -C "$RUNNER_TEMP/gen" checkout -q FETCH_HEAD -- scripts/lib tests/108
+          echo "PIN=$PIN" >> "$GITHUB_ENV"
+      - name: The generator's fixture test
+        timeout-minutes: 10
+        run: bash "$RUNNER_TEMP/gen/tests/108/image-sbom-108.sh" "$RUNNER_TEMP/gen/scripts/lib/image_sbom.py"
+      - name: Make the SBOM twice and compare
+        timeout-minutes: 15
+        run: |
+          F=$RUNNER_TEMP/fw
+          [ -s "$F/go-version-m.txt" ] || { echo "no go-version-m.txt in firmware-${{ inputs.board }} (C11)"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/sbom"
+          for i in 1 2; do
+            python3 -I "$RUNNER_TEMP/gen/scripts/lib/image_sbom.py" --rootfs "$F/root.squashfs" --bootimg "$F/boot.img" \
+              --batman-commit "$PIN" --go-list "$F/go-version-m.txt" > "$RUNNER_TEMP/s$i.json"
+          done
+          cmp "$RUNNER_TEMP/s1.json" "$RUNNER_TEMP/s2.json"
+          cp "$RUNNER_TEMP/s1.json" "$RUNNER_TEMP/sbom/sbom.cdx.json"
+      - name: Upload SBOM
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
+        with:
+          name: sbom-${{ inputs.board }}
+          path: ${{ runner.temp }}/sbom/sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 5
