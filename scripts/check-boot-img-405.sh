@@ -3,7 +3,12 @@
 # A format check, not a security boundary: anyone can sign with the development key (see sign-boot-img.sh).
 #
 #   check-boot-img-405.sh --img <boot.img> --sig <boot.sig> --pubkey <dev public key PEM> --layout <ab-layout>
-#                         --kconfig <kernel .config>
+#                         --kconfig <kernel .config> [--tree <dir>]
+#   --tree (Batman #405 B group): the file list and the three files G3-G6 read come from <dir> instead of mtools:
+#   <dir>/files.txt (exactly what `mdir -/ -b -i <boot.img> ::` prints) and <dir>/{cmdline-a.txt, cmdline-b.txt,
+#   config.txt}. The signing computer extracts them with a memory-safe reader and runs no mtools; the rules are the
+#   same code in both modes, only the source changes. G1 and G2 always read the image file itself.
+#   SHA-256: sha256sum, else shasum -a 256, else openssl dgst -sha256 -r (the first one present).
 #   rc 0 = the format holds; rc 1 = a rule is broken (the message names it); rc 2 = nothing to check (an input is
 #   missing or unreadable) — never a pass.
 #
@@ -20,10 +25,11 @@
 #      each once, and no other cmdline= line anywhere
 #   G7 the kernel config has CONFIG_PANIC_TIMEOUT=1
 set -u
-img=""; sig=""; pub=""; lay=""; kc=""
+img=""; sig=""; pub=""; lay=""; kc=""; tree=""
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--img) img=${2:-} ;; --sig) sig=${2:-} ;; --pubkey) pub=${2:-} ;; --layout) lay=${2:-} ;; --kconfig) kc=${2:-} ;;
+	--tree) tree=${2:-} ;;
 	*) echo "check-boot-img: unknown argument $1" >&2; exit 2 ;;
 	esac
 	shift 2 2>/dev/null || { echo "check-boot-img: $1 needs a value" >&2; exit 2; }
@@ -31,7 +37,19 @@ done
 for f in "$img" "$sig" "$pub" "$lay" "$kc"; do
 	[ -n "$f" ] && [ -f "$f" ] && [ -r "$f" ] || { echo "check-boot-img: nothing to check: missing input [$f]" >&2; exit 2; }
 done
-for t in openssl sha256sum mdir mcopy; do command -v $t >/dev/null || { echo "check-boot-img: tool $t missing" >&2; exit 2; }; done
+if [ -n "$tree" ]; then
+	for f in files.txt cmdline-a.txt cmdline-b.txt config.txt; do
+		[ -f "$tree/$f" ] && [ ! -L "$tree/$f" ] || { echo "check-boot-img: nothing to check: --tree has no regular $f" >&2; exit 2; }
+	done
+	tools="openssl"
+else
+	tools="openssl mdir mcopy"
+fi
+for t in $tools; do command -v $t >/dev/null || { echo "check-boot-img: tool $t missing" >&2; exit 2; }; done
+hash256(){ # stdin -> lowercase hex SHA-256 (the first tool present)
+	if command -v sha256sum >/dev/null; then sha256sum | cut -d' ' -f1
+	elif command -v shasum >/dev/null; then shasum -a 256 | cut -d' ' -f1
+	else openssl dgst -sha256 -r | cut -d' ' -f1; fi; }
 export MTOOLS_SKIP_CHECK=1
 fail(){ echo "check-boot-img: FAIL $*" >&2; exit 1; }
 lv(){ v=$(sed -n "s/^$1=//p" "$lay" | head -n 1); [ -n "$v" ] || { echo "check-boot-img: ab-layout has no $1" >&2; exit 2; }; printf '%s' "$v"; }
@@ -45,7 +63,8 @@ n=$(wc -c < "$img" | tr -d ' ')
 [ "$n" -le 180000000 ] || fail "G2 boot.img is larger than the 180 MB ramdisk limit"
 
 # ---- G1 signature (rpi-eeprom-digest layout)
-h=$(sha256sum < "$img" | cut -d' ' -f1)
+h=$(hash256 < "$img")
+case "$h" in *[!0-9a-f]*|'') echo "check-boot-img: nothing to check: no SHA-256 tool" >&2; exit 2 ;; esac
 [ "$(sed -n 1p "$sig")" = "$h" ] || fail "G1 boot.sig's sha256 line is not sha256(boot.img) ($h)"
 rs=$(sed -n 's/^rsa2048: \([0-9a-f]*\)$/\1/p' "$sig" | head -n 1)
 [ ${#rs} = 512 ] || fail "G1 boot.sig has no rsa2048 signature line"
@@ -57,7 +76,8 @@ openssl dgst -sha256 -verify "$pub" -signature "$W/sig.bin" "$img" >/dev/null 2>
 	|| fail "G1 the signature does not verify boot.img under the given public key"
 
 # ---- the file list (G3, G4)
-mdir -i "$img" -/ -b :: > "$W/ls" 2>/dev/null || fail "G3 boot.img is not a readable FAT image"
+if [ -n "$tree" ]; then cp "$tree/files.txt" "$W/ls"
+else mdir -i "$img" -/ -b :: > "$W/ls" 2>/dev/null || fail "G3 boot.img is not a readable FAT image"; fi
 : > "$W/files"
 while IFS= read -r p; do
 	p=${p#::}; p=${p#/}
@@ -77,7 +97,8 @@ done < "$W/files"
 for f in kernel8.img start4.elf fixup4.dat bcm2711-rpi-4-b.dtb config.txt cmdline-a.txt cmdline-b.txt; do
 	grep -qix "$f" "$W/files" || fail "G4 $f is missing from boot.img"
 done
-get(){ mcopy -n -i "$img" "::/$1" "$W/$2" 2>/dev/null || fail "cannot read $1 from boot.img"; }
+get(){ if [ -n "$tree" ]; then cp "$tree/$1" "$W/$2" || fail "cannot read $1 from the tree"
+	else mcopy -n -i "$img" "::/$1" "$W/$2" 2>/dev/null || fail "cannot read $1 from boot.img"; fi; }
 
 # ---- G5 the two cmdlines, byte for byte
 get cmdline-a.txt ca; get cmdline-b.txt cb
