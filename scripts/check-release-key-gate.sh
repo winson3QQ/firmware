@@ -17,6 +17,10 @@
 # whoever can change both the key and its pin can pass it (§3.7.2 界線).
 set -u
 fail(){ echo "release-key-gate: FAIL: $*" >&2; exit 1; }
+hash256(){ # stdin -> lowercase hex SHA-256: sha256sum, else shasum -a 256, else openssl dgst -sha256 -r (Batman #405 B)
+	if command -v sha256sum >/dev/null; then sha256sum | cut -d' ' -f1
+	elif command -v shasum >/dev/null; then shasum -a 256 | cut -d' ' -f1
+	else openssl dgst -sha256 -r | cut -d' ' -f1; fi; }
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 FEED=${BATMAN_FEED:-$TOP/feeds/batman}
 R=${1:-}; MODE=${2:---normal}
@@ -53,7 +57,7 @@ if [ "$CH" = rel ]; then
 	PIN=$FEED/scripts/release-root.fpr
 	[ -f "$PIN" ] && [ ! -L "$PIN" ] || fail "no pinned R fingerprint ($PIN): no rel build before R exists (#255)"
 	want=$(tr -d ' \n' < "$PIN")
-	got=$(printf %s "$pub" | xxd -r -p | sha256sum | cut -d' ' -f1)
+	got=$(printf %s "$pub" | xxd -r -p | hash256)
 	[ "$got" = "$want" ] || fail "release-root.pub is not R (fingerprint $got, pinned $want)"
 	echo "release-key-gate: ok (rel: R ${got:0:16}…, min serial $ser)"
 elif [ -n "$BENCH" ]; then

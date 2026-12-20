@@ -37,7 +37,17 @@ img(){ rm -f "$2"; mkfs.fat -C -F 16 -S 512 -s 4 "$2" $(( ${3:-$IMGB} / 1024 )) 
 # sig <img> <key> [sha override] -> rpi-eeprom-digest layout
 sig(){ local h; h=${3:-$(sha256sum < "$1" | cut -d' ' -f1)}
 	printf '%s\nts: 1765526400\nrsa2048: %s\n' "$h" "$(openssl dgst -sha256 -sign "$2" "$1" | od -An -tx1 | tr -d ' \n')"; }
-gate(){ sh "$C" --img "$T/b.img" --sig "$T/b.sig" --pubkey "$T/dev.pub" --layout "$T/ab-layout" --kconfig "$T/kconfig" 2>&1; }
+# GATE_MODE=tree (Batman #405 B group, row B-G1): the same cases through --tree, the tree built here with mtools the
+# way the signing computer builds it with its own reader; every case must end the same as in the mtools mode
+gate(){ local x=""
+	if [ "${GATE_MODE:-}" = tree ]; then
+		rm -rf "$T/tree"; mkdir "$T/tree"
+		MTOOLS_SKIP_CHECK=1 mdir -/ -b -i "$T/b.img" :: > "$T/tree/files.txt" 2>/dev/null
+		for f in cmdline-a.txt cmdline-b.txt config.txt; do
+			MTOOLS_SKIP_CHECK=1 mtype -i "$T/b.img" "::/$f" > "$T/tree/$f" 2>/dev/null || rm -f "$T/tree/$f"; done
+		x="--tree $T/tree"
+	fi
+	sh "$C" --img "$T/b.img" --sig "$T/b.sig" --pubkey "$T/dev.pub" --layout "$T/ab-layout" --kconfig "$T/kconfig" $x 2>&1; }
 # t <want rc> <name> <reason ERE or -> <a shell snippet that breaks ONE thing in $T/s (sources) / $T/b.img / $T/b.sig or ->
 t(){ src "$T/s"; local pre=- post=-
 	case "$4" in src:*) pre=${4#src:} ;; img:*|sig:*|kc:*) post=$4 ;; esac
@@ -94,5 +104,18 @@ printf 'CONFIG_ARM64=y\nCONFIG_PANIC_TIMEOUT=1\n' > "$T/kconfig"   # the G7 case
 if [ -f "$T/o1/boot.img" ] && cp "$T/o1/boot.img" "$T/b.img" && cp "$T/o1/boot.sig" "$T/b.sig" && gate >/dev/null; then pass=$((pass+1)); echo "ok   G8 the builder's output passes the gate (cmdline.txt and partuuid.txt dropped, cmdlines written)"
 else bad=$((bad+1)); echo "BAD  G8 the builder's output passes the gate: $(gate 2>&1 | tail -1)"; fi
 
-echo "BOOT-IMG-GATE $pass passed, $bad failed"
+# ---- B-G2 (Batman #405 B): SHA-256 without sha256sum — shasum -a 256, then openssl dgst -sha256 -r
+src "$T/s"; img "$T/s" "$T/b.img" && sig "$T/b.img" "$T/dev.pem" > "$T/b.sig"
+printf 'CONFIG_ARM64=y\nCONFIG_PANIC_TIMEOUT=1\n' > "$T/kconfig"
+for drop in sha256sum "sha256sum shasum"; do
+	fb="$T/fb-$(echo $drop | tr ' ' '-')"; mkdir -p "$fb"
+	for t in sh dash bash sed head wc tr cut awk openssl mdir mcopy mtype cmp grep mktemp rm cp cat od dd shasum perl env; do
+		case " $drop " in *" $t "*) continue ;; esac
+		p=$(command -v $t) && ln -sf "$p" "$fb/$t"; done
+	if [ "$drop" = sha256sum ] && [ ! -e "$fb/shasum" ]; then echo "SKIP B-G2 shasum not installed here"; continue; fi
+	out=$(PATH="$fb" GATE_MODE= gate); rc=$?
+	if [ $rc = 0 ]; then pass=$((pass+1)); echo "ok   B-G2 good image passes without: $drop"
+	else bad=$((bad+1)); echo "BAD  B-G2 without $drop: rc $rc: $(echo "$out" | tail -1)"; fi
+done
+echo "BOOT-IMG-GATE $pass passed, $bad failed${GATE_MODE:+ (mode $GATE_MODE)}"
 [ "$bad" = 0 ] && [ "$pass" -gt 0 ]
