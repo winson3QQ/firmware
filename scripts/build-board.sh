@@ -16,10 +16,12 @@
 #     <board>        ekh-bcm2711 (Pi 4) | ekh-bcm2710 (Pi 3A+)
 #     --update-lock  regenerate boards/<board>/batman-config.lock from the recipe and stop
 #                    (review + commit the diff: it is a deliberate recipe change)
-#     --card-only    (root: losetup/mount/mkfs) assemble the flash-able A/B card image from THIS build's
-#                    rootfs + boot files and run the card invariants. Builds nothing; refuses if the
-#                    build outputs do not match the board's saved stamp.
-#                    P6_PAYLOAD=<dir> (env) bakes a p6 payload, e.g. the Pi 4 OTS flash-and-go tars.
+#     --card-only    (root: losetup/mount/mkfs) assemble the flash-able A/B card image and run the card
+#                    invariants. Builds nothing; refuses if the build outputs do not match the board's saved stamp.
+#                    Pi 4 (Batman #405 boot format): EEPROM="<timestamp> <sha256>" (vcgencmd on the board) and
+#                    MANIFEST=<the payload's signed update manifest> are required; PAYLOAD=<payload.tar.gz> (default
+#                    this build's); P6_IMAGES=<dir> preloads the signed OTS image set (Batman #405 A).
+#                    Pi 3: this build's rootfs + boot files; P6_PAYLOAD=<dir> (env) bakes a p6 payload.
 #
 # Steps (each one stops on failure):
 #   1 recipe     boards/<board>/batman-recipe = the openmanet_setup.sh arguments (CI reads it too)
@@ -38,7 +40,8 @@
 #                must equal step 4's and its DISTRIB_TARGET this board's SoC. Card AND payload use it.
 #                Every board patch's Batman-Witness must hold in it (scripts/patch-witness.sh, #275).
 #   8 payload    scripts/local-ab-tar.sh -> the sysupgrade A/B payload (+ boot files kept for the card)
-#   9 card       (--card-only, root) feeds/batman/scripts/build-ab-image.sh + tests/ab-card-invariants.sh
+#   9 card       (--card-only, root) scripts/lib-card.sh bb_card: feeds/batman/scripts/build-ab-image.sh +
+#                tests/405/card-invariants-405.sh (Pi 4) / tests/ab-card-invariants.sh (Pi 3)
 #  10 out        $OUT_ROOT/<version>[-se]/<board>/ with SHA256SUMS (-se: a chip image, --se)
 set -euo pipefail
 
@@ -76,6 +79,8 @@ mkdir -p logs
 . scripts/lib-wbox.sh
 # Batman #108: the local build's SBOM step (scripts/lib-sbom.sh; Pi 4 only)
 . scripts/lib-sbom.sh
+# Batman #405 A group: the card step and the host verifier it needs (scripts/lib-card.sh)
+. scripts/lib-card.sh
 bb_lock logs/.build-board.lock
 wbox_env_reset
 # #255: the chip backend comes from --se only, never from the calling shell (as BATMAN_PROV_TEST, above)
@@ -253,19 +258,17 @@ if [ "$CARD_ONLY" = 0 ]; then
 	echo "payload root.squashfs == $ROOTSQ"
 	# Batman #108 §3.2: the SBOM of this image from the pinned generator; a failure fails the build (Pi 4 only)
 	bb_sbom "$BOARD" "$ROOTSQ" "$OUTD/batman-$VERK-$BOARD-ab-payload.tar.gz" "$OUTD" feeds/batman
+	# Batman #405 A §4.4: the host batman-relverify --card-only gives the card tool (built here, as the tree owner)
+	if [ "$BOARD" = ekh-bcm2711 ]; then
+		bb_relverify feeds/batman "$OUTD/batman-relverify" "$TOP/staging_dir/hostpkg/lib/go-$GOV/bin/go"
+	fi
 else
 	say "9 card image + invariants"
 	[ "$(id -u)" = 0 ] || { echo "--card-only needs root (losetup/mount/mkfs)" >&2; exit 1; }
 	[ -d "$OUTD" ] && [ -d "$BOOTDIR" ] || { echo "no $OUTD or $BOOTDIR — run the build (without --card-only) first" >&2; exit 1; }
-	CARDIMG="$OUTD/batman-$VERK-$BOARD-ab.img"
-	# root-owned copy of the boot files: build-ab-image.sh (Batman <= 61996cc) copies them onto the FAT
-	# boot slots with `cp -a`, which fails ("preserve ownership") for files the tree owner extracted.
-	BD=$(mktemp -d); trap 'rm -rf "$BD"' EXIT; cp -r "$BOOTDIR"/. "$BD"/
-	CARDENV=(ROOTFS="$TOP/$ROOTSQ" BOOTDIR="$BD" OUT="$CARDIMG" SOC="$SOC")
-	[ -n "${P6_PAYLOAD:-}" ] && CARDENV+=(P6_PAYLOAD="$P6_PAYLOAD")
-	env "${CARDENV[@]}" bash feeds/batman/scripts/build-ab-image.sh
-	SOC=$SOC bash feeds/batman/tests/ab-card-invariants.sh | tee "$OUTD/ab-card-invariants.txt"
-	grep -q ' 0 failed' "$OUTD/ab-card-invariants.txt" || { echo "card invariants failed" >&2; exit 1; }
+	# Batman #405 A §4.4 (scripts/lib-card.sh): Pi 4 the new format from the payload + its signed manifest (EEPROM and
+	# MANIFEST from the environment) and the new-format invariants; Pi 3 the loose files as before
+	bb_card "$BOARD" "$OUTD" "$VERK" "$BOOTDIR" "$TOP/$ROOTSQ" "$SOC" feeds/batman
 fi
 
 say "10 out"

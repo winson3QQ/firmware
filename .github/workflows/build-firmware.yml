@@ -309,6 +309,8 @@ jobs:
           # Batman #108 §3.2, §3.4: the local build's SBOM step (scripts/lib-sbom.sh) and the attest job's input check
           bash scripts/test-build-board-sbom.sh
           bash scripts/test-check-release-attest-inputs.sh
+          # Batman #405 A §4.4: --card-only's card step (scripts/lib-card.sh), on a fake feed — no root, no loop device
+          bash scripts/test-build-board-card.sh
           # Batman #108 C11: go-version-m.txt — the staged go's raw `go version -m` over the rootfs, paths relative to
           # its root, Pi 4 only, in the firmware-<board> artifact (not one of the five sums names); the SBOM job reads it
           if [ "${{ inputs.board }}" = ekh-bcm2711 ]; then

@@ -1,0 +1,8 @@
+# scripts/test-build-board-card.sh before lib-card.sh and the build-board.sh change (branch base 5cfc6b8), WSL, 2026-12-21
+BAD  no scripts/lib-card.sh
+BAD  build-board.sh sources lib-card.sh — missing
+BAD  build-board.sh bb_card call — 
+BAD  build-board.sh no longer calls the card builder itself — 176:	env "${CARDENV[@]}" bash feeds/batman/scripts/build-ab-image.sh
+BAD  build-board.sh bb_relverify — 
+BAD  only 5 cases ran, want 23
+RESULT build-board card test: 0 ok, 6 bad
