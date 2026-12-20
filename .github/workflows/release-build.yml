@@ -3,7 +3,7 @@ name: release-build (Batman #405)
 # Batman #405 design §2.7: the ONE entry that builds a `rel` image. Manual only, main only, no workflow input (the
 # version and N come from batman-release.env BATMAN_REL_RELEASE / BATMAN_REL_BUILD_N, so one commit = one version),
 # no cache, every action pinned to a commit, and a build-provenance attestation per file in THIS workflow's own job,
-# so the attestation's buildConfigURI and buildSignerURI both name this file. The owner downloads the five files and
+# so the attestation's buildConfigURI and buildSignerURI both name this file. The owner downloads the six files (#108: the SBOM is the sixth) and
 # runs Batman's scripts/release-sign.sh, which checks all of this again before signing (rows R1-R11, R17).
 # The tag-triggered build-release.yml / github-release.yml are gone: pushing a tag starts nothing that can write.
 
@@ -34,6 +34,10 @@ jobs:
       release: true
     secrets: inherit
 
+  # Batman #108 §3.4 (N-10, P-5): check out this same commit, download the artifacts OUTSIDE the checkout, and run the
+  # input check from the checkout; sums come from the build job through env:. Only then the six files are renamed,
+  # attested and uploaded. release-ekh-bcm2711 holds exactly the six files the signing tool's fetch accepts (#405 B);
+  # SHA256SUMS.release (with the SBOM's line) goes in its own artifact.
   attest:
     needs: build
     runs-on: ubuntu-24.04
@@ -42,36 +46,52 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803   # v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8.0.2
         with:
           name: firmware-ekh-bcm2711
-          path: out
-      - name: The five files a release attests (Batman trace §19k)
+          path: ${{ runner.temp }}/out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8.0.2
+        with:
+          name: sbom-ekh-bcm2711
+          path: ${{ runner.temp }}/sbom
+      - name: The build job's sums and the SBOM (Batman #108 C4, T-CI9, T-CI10)
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: bash scripts/check-release-attest-inputs.sh "$RUNNER_TEMP/out" "$RUNNER_TEMP/sbom"
+      - name: The six files a release attests (Batman trace §19k, #108 §3.5)
         run: |
-          cd out
-          [ -f ab-payload-ekh-bcm2711.tar.gz ] || { echo "no payload"; exit 1; }
-          mv ab-payload-ekh-bcm2711.tar.gz payload.tar.gz
-          for f in payload.tar.gz boot.img boot.sig root.squashfs kernel.config; do
-            [ -s "$f" ] || { echo "missing $f"; exit 1; }
-          done
-          sha256sum payload.tar.gz boot.img boot.sig root.squashfs kernel.config | tee SHA256SUMS.release
+          R=$RUNNER_TEMP/rel; mkdir -p "$R" "$RUNNER_TEMP/sums"
+          cp "$RUNNER_TEMP/out/ab-payload-ekh-bcm2711.tar.gz" "$R/payload.tar.gz"
+          for f in boot.img boot.sig root.squashfs kernel.config; do cp "$RUNNER_TEMP/out/$f" "$R/$f"; done
+          cp "$RUNNER_TEMP/sbom/sbom.cdx.json" "$R/sbom.cdx.json"
+          (cd "$R" && sha256sum payload.tar.gz boot.img boot.sig root.squashfs kernel.config sbom.cdx.json) | tee "$RUNNER_TEMP/sums/SHA256SUMS.release"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8   # v4.2.2
         with:
           subject-path: |
-            out/payload.tar.gz
-            out/boot.img
-            out/boot.sig
-            out/root.squashfs
-            out/kernel.config
+            ${{ runner.temp }}/rel/payload.tar.gz
+            ${{ runner.temp }}/rel/boot.img
+            ${{ runner.temp }}/rel/boot.sig
+            ${{ runner.temp }}/rel/root.squashfs
+            ${{ runner.temp }}/rel/kernel.config
+            ${{ runner.temp }}/rel/sbom.cdx.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
         with:
           name: release-ekh-bcm2711
           path: |
-            out/payload.tar.gz
-            out/boot.img
-            out/boot.sig
-            out/root.squashfs
-            out/kernel.config
-            out/SHA256SUMS.release
+            ${{ runner.temp }}/rel/payload.tar.gz
+            ${{ runner.temp }}/rel/boot.img
+            ${{ runner.temp }}/rel/boot.sig
+            ${{ runner.temp }}/rel/root.squashfs
+            ${{ runner.temp }}/rel/kernel.config
+            ${{ runner.temp }}/rel/sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7
+        with:
+          name: release-sums-ekh-bcm2711
+          path: ${{ runner.temp }}/sums/SHA256SUMS.release
           if-no-files-found: error
           retention-days: 5

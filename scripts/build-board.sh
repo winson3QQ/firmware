@@ -74,6 +74,8 @@ mkdir -p logs
 # #254: the -wbox steps (scripts/lib-wbox.sh); one build per tree; BATMAN_WBOX / BATMAN_PROV_TEST come from --wbox
 # only, never from the calling shell (r1 A-M2)
 . scripts/lib-wbox.sh
+# Batman #108: the local build's SBOM step (scripts/lib-sbom.sh; Pi 4 only)
+. scripts/lib-sbom.sh
 bb_lock logs/.build-board.lock
 wbox_env_reset
 # #255: the chip backend comes from --se only, never from the calling shell (as BATMAN_PROV_TEST, above)
@@ -249,6 +251,8 @@ if [ "$CARD_ONLY" = 0 ]; then
 	tar xzf "$OUTD/batman-$VERK-$BOARD-ab-payload.tar.gz" -O root.squashfs | cmp -s - "$ROOTSQ" \
 		|| { echo "the payload's root.squashfs is not $ROOTSQ" >&2; exit 1; }
 	echo "payload root.squashfs == $ROOTSQ"
+	# Batman #108 §3.2: the SBOM of this image from the pinned generator; a failure fails the build (Pi 4 only)
+	bb_sbom "$BOARD" "$ROOTSQ" "$OUTD/batman-$VERK-$BOARD-ab-payload.tar.gz" "$OUTD" feeds/batman
 else
 	say "9 card image + invariants"
 	[ "$(id -u)" = 0 ] || { echo "--card-only needs root (losetup/mount/mkfs)" >&2; exit 1; }
